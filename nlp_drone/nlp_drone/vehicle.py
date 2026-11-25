@@ -43,6 +43,12 @@ HEIGHT_HOLD_STEP_M = 0.05
 HEIGHT_HOLD_PERIOD_S = 0.3
 FLOOR_FILTER = 0.2          # per 10 Hz position sample (~0.5 s time constant)
 MIN_VALID_RANGE_M = 0.05    # below this the rangefinder is too close to the floor to trust for the floor estimate
+# Landed but still armed: on 2026-11-25 ArduPilot's land detector never fired after a LAND on the tether, the motors
+# idled on the floor, and the program timed out and exited leaving the drone armed. The program now stops the motors
+# itself once the rangefinder shows the drone on the floor for GROUND_DISARM_S while in LAND (or when it exits).
+GROUND_HEIGHT_M = 0.05
+GROUND_DISARM_S = 3.0
+LAND_TIMEOUT_S = 60
 EKF_HAS_POS_REL = ML.EKF_POS_HORIZ_REL | ML.EKF_POS_HORIZ_ABS
 EKF_HAS_POS_PRED = EKF_HAS_POS_REL | ML.EKF_PRED_POS_HORIZ_REL | ML.EKF_PRED_POS_HORIZ_ABS
 
@@ -93,7 +99,8 @@ class Drone:
         for msg_id in (ML.MAVLINK_MSG_ID_LOCAL_POSITION_NED, ML.MAVLINK_MSG_ID_GLOBAL_POSITION_INT,
                        ML.MAVLINK_MSG_ID_ATTITUDE, ML.MAVLINK_MSG_ID_EKF_STATUS_REPORT,
                        ML.MAVLINK_MSG_ID_DISTANCE_SENSOR,
-                       ML.MAVLINK_MSG_ID_SERVO_OUTPUT_RAW, ML.MAVLINK_MSG_ID_ATTITUDE_TARGET):  # for the flight log
+                       ML.MAVLINK_MSG_ID_SERVO_OUTPUT_RAW, ML.MAVLINK_MSG_ID_ATTITUDE_TARGET,   # for the flight log
+                       ML.MAVLINK_MSG_ID_VIBRATION):   # vibration + accel clipping: suspected cause of the climbs (2026-11-25)
             self._cmd(ML.MAV_CMD_SET_MESSAGE_INTERVAL, msg_id, 100_000)          # 10 Hz
         self._update(1.0)
         self.ensure_ekf_failsafe()
@@ -176,12 +183,11 @@ class Drone:
             raise RuntimeError(f"{self.height_m():.2f} m, above the {self.max_height_m:g} m ceiling - motors stopped")
         self.log(f"  {self.height_m():.2f} m: at the {self.max_height_m:g} m height ceiling - landing")
         self.m.set_mode(self.m.mode_mapping()["LAND"])
-        end = time.time() + 30
-        while self.armed and time.time() < end:
-            self._update(0.1)
+        def above_kill_height():
             if self._range_fresh() and self.height_m() > self.max_height_m + CEILING_KILL_MARGIN_M:
                 self.kill()
                 raise RuntimeError(f"{self.height_m():.2f} m during the ceiling landing - motors stopped")
+        self._wait_disarmed(30, "ceiling landing", each=above_kill_height)
         raise RuntimeError(f"reached the {self.max_height_m:g} m height ceiling - landed")
 
     def _wait(self, cond, timeout, what):
@@ -193,6 +199,57 @@ class Drone:
             self._check_upright()
             self._height_hold()
         self._check_upright()
+
+    def on_ground(self):
+        """True when the downward rangefinder shows the drone sitting on the floor."""
+        return self._range_fresh() and self.range_ground is not None and self.height_m() <= GROUND_HEIGHT_M
+
+    def _stop_motors_on_ground(self, why):
+        self.log(f"  {why} - stopping the motors")
+        for _ in range(5):
+            self.kill()
+            self._update(0.5)
+            if not self.armed:
+                return True
+        return False
+
+    def _wait_disarmed(self, timeout, what, each=None):
+        """Wait for the disarm that follows a LAND. If ArduPilot keeps the motors running although the rangefinder
+        shows the drone on the floor for GROUND_DISARM_S, disarm it ourselves; never leave it armed on the floor."""
+        end, since = time.time() + timeout, None
+        while self.armed:
+            self._update(0.2)
+            tilt = math.degrees(max(abs(self.roll), abs(self.pitch)))
+            if self.armed and tilt > FLIP_LIMIT_DEG:
+                self.kill()
+                raise RuntimeError(f"tilted {tilt:.0f} deg while landing - motors stopped")
+            if each:
+                each()
+            if self.armed and self.on_ground():
+                since = since or time.time()
+                if time.time() - since >= GROUND_DISARM_S and \
+                        self._stop_motors_on_ground(f"on the floor for {GROUND_DISARM_S:g} s but still armed"):
+                    return
+            else:
+                since = None
+            if self.armed and time.time() > end:
+                if self.on_ground() and self._stop_motors_on_ground("landing timed out on the floor"):
+                    return
+                raise TimeoutError(f"{what} (last vehicle message: {self.last_text!r})")
+
+    def safe_stop(self):
+        """Called when the program ends: never leave the drone armed. On the floor: stop the motors.
+        In the air: LAND, then disarm as above."""
+        self._update(0.5)
+        if not self.armed:
+            return "disarmed"
+        if self.on_ground():
+            self._stop_motors_on_ground("program ending with the drone armed on the floor")
+            return "motors stopped on the floor"
+        self.target_height = None
+        self.m.set_mode(self.m.mode_mapping()["LAND"])
+        self._wait_disarmed(LAND_TIMEOUT_S, "landing before exit")
+        return "landed and disarmed"
 
     def _z_for_height(self, height):
         """EKF z that puts the drone `height` above the floor, or None if the floor isn't known yet."""
@@ -290,7 +347,7 @@ class Drone:
                                                     level, 0, 0, 0, 0.3)
                 self._update(0.1)
         self.m.set_mode(self.m.mode_mapping()["LAND"])
-        self._wait(lambda: not self.armed, 30, "landing after an aborted slow take-off")
+        self._wait_disarmed(30, "landing after an aborted slow take-off")
         raise RuntimeError(f"slow take-off aborted and landed: {why}")
 
     def _set_param(self, name, value):
@@ -427,7 +484,7 @@ class Drone:
     def land(self):
         self.target_height = None
         self.set_mode("LAND")
-        self._wait(lambda: not self.armed, 60, "landing and disarm")
+        self._wait_disarmed(LAND_TIMEOUT_S, "landing and disarm")
         return {"landed": True}
 
     def kill(self):

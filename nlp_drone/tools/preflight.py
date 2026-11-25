@@ -22,6 +22,7 @@ GOOD_V = 12.2
 GYRO_LIMIT_DPS = 1.0        # mean rate while still; bigger = gyro offsets wrong (moved during power-up)
 YAW_DRIFT_LIMIT_DPM = 5.0   # deg per minute of yaw drift while still (no compass: yaw is pure gyro)
 SAMPLE_S = 10
+VZ_LIMIT_MS = 0.05          # EKF vertical speed while still: more = the EKF has no usable height on the ground
 
 # value expected on the FC (tuning round 1 + safety settings), with a tolerance
 EXPECTED = {
@@ -30,7 +31,7 @@ EXPECTED = {
     "ATC_RAT_PIT_P": 0.09, "ATC_RAT_PIT_I": 0.09, "ATC_RAT_PIT_D": 0.0027,
     "MOT_THST_HOVER": None,            # just report it
     "FS_EKF_THRESH": 0.8, "FS_GCS_ENABLE": 5, "FENCE_ENABLE": 1, "FENCE_ALT_MAX": 1.5,
-    "EK3_SRC1_POSZ": 2, "EK3_RNG_USE_HGT": 70, "WP_SPD_UP": 0.5, "WP_SPD_DN": 0.5, "FLOW_ORIENT_YAW": -9000,
+    "EK3_SRC1_POSZ": 1, "EK3_RNG_USE_HGT": 70, "WP_SPD_UP": 0.5, "WP_SPD_DN": 0.5, "FLOW_ORIENT_YAW": -9000,
 }
 
 
@@ -88,13 +89,14 @@ def main():
 
     for msg_id, hz in ((ML.MAVLINK_MSG_ID_ATTITUDE, 20), (ML.MAVLINK_MSG_ID_SYS_STATUS, 2),
                        (ML.MAVLINK_MSG_ID_DISTANCE_SENSOR, 10), (ML.MAVLINK_MSG_ID_OPTICAL_FLOW, 10),
-                       (ML.MAVLINK_MSG_ID_EKF_STATUS_REPORT, 2)):
+                       (ML.MAVLINK_MSG_ID_EKF_STATUS_REPORT, 2), (ML.MAVLINK_MSG_ID_LOCAL_POSITION_NED, 10)):
         stream(m, msg_id, hz)
     print(f"\nsampling for {SAMPLE_S} s - keep the drone completely still ...")
-    rates, yaws, volts, rng, flowq, ekf = [], [], [], [], [], None
+    rates, yaws, volts, rng, flowq, ekf, vert = [], [], [], [], [], None, []
     t0 = time.time()
     while time.time() - t0 < SAMPLE_S:
-        msg = m.recv_match(type=["ATTITUDE", "SYS_STATUS", "DISTANCE_SENSOR", "OPTICAL_FLOW", "EKF_STATUS_REPORT"],
+        msg = m.recv_match(type=["ATTITUDE", "SYS_STATUS", "DISTANCE_SENSOR", "OPTICAL_FLOW", "EKF_STATUS_REPORT",
+                                 "LOCAL_POSITION_NED"],
                            blocking=True, timeout=1)
         if msg is None:
             continue
@@ -110,6 +112,8 @@ def main():
             flowq.append(msg.quality)
         elif t == "EKF_STATUS_REPORT":
             ekf = msg
+        elif t == "LOCAL_POSITION_NED":
+            vert.append((msg.z, msg.vz))
 
     print("\nbattery")
     if volts:
@@ -152,6 +156,16 @@ def main():
         print("  BAD  no optical-flow messages"); problems.append("no optical flow messages")
     if ekf:
         print(f"  --   EKF flags 0x{ekf.flags:04x}, velocity variance {ekf.velocity_variance:.2f}")
+    if len(vert) > 20:
+        vz = statistics.mean(v for _, v in vert)
+        dz = vert[-1][0] - vert[0][0]
+        ok = abs(vz) < VZ_LIMIT_MS and abs(dz) < 0.15      # a barometer wanders ~0.1 m indoors; the vz bias is what matters
+        print(f"  {'OK ' if ok else 'BAD'}  EKF vertical speed {vz:+.3f} m/s, height estimate moved {-dz:+.2f} m while still")
+        if not ok:
+            problems.append(f"EKF height drifting while still ({vz:+.3f} m/s, {-dz:+.2f} m in {SAMPLE_S} s) - "
+                            "(barometer still warming up, or no valid height source on the ground)")
+    else:
+        print("  ??   too few LOCAL_POSITION_NED messages"); problems.append("no EKF position data")
 
     print("\n" + ("PASS - ready for props on" if not problems else "NOT READY:\n  - " + "\n  - ".join(problems)))
     m.close()

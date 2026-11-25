@@ -145,7 +145,16 @@ def main():
         print("  program stopped after the emergency stop - check the drone before flying again")
     except KeyboardInterrupt:
         print("\nbye")
+    except Exception as e:                               # report it, then make sure the drone is safe below
+        print(f"  ERROR: {type(e).__name__}: {e}")
     finally:
+        if drone is not None:                            # never exit leaving the drone armed
+            try:
+                state = drone.safe_stop()
+                if state != "disarmed":
+                    print(f"  safety on exit: {state}")
+            except BaseException as e:
+                print(f"  WARNING: could not confirm the drone is disarmed ({e}) - press Ctrl+\\ or unplug the battery")
         if proc:
             sim.stop(proc)
 
