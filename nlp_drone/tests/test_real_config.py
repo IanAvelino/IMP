@@ -97,7 +97,7 @@ def test_height_hold_on_rangefinder_despite_ekf_height_drift(sitl):
     (barometer as the only height source, drifting 4 cm/s): the hold must still keep the rangefinder height."""
     from nlp_drone.vehicle import Drone
     drone = Drone(sitl, log=lambda *a: None)
-    for name, value in (("EK3_SRC1_POSZ", 1), ("EK3_RNG_USE_HGT", -1)):
+    for name, value in (("EK3_SRC1_POSZ", 1), ("EK3_SRC2_POSZ", 1), ("EK3_RNG_USE_HGT", -1)):   # barometer only
         drone._set_param(name, value)
     drone._update(5.0)
     drone.takeoff(0.5)
@@ -116,6 +116,35 @@ def test_height_hold_on_rangefinder_despite_ekf_height_drift(sitl):
     drone.land()
     print(f"\nEKF height drifted {ekf_drift:.2f} m; rangefinder height {min(heights):.2f}-{max(heights):.2f} m")
     assert ekf_drift > 0.3, "the EKF height did not drift - the test is not exercising the height hold"
+    assert 0.4 <= min(heights) and max(heights) <= 0.6, f"held {min(heights):.2f}-{max(heights):.2f} m, not 0.5 m"
+
+
+def test_rangefinder_height_source_in_flight(sitl):
+    """The real configuration: barometer height on the floor (source set 1), switched to the rangefinder once
+    airborne (set 2). With the barometer drifting 4 cm/s in the air, the EKF itself must stay honest: its vertical
+    speed near zero and its height steady, and the drone must hold the requested rangefinder height."""
+    from nlp_drone.vehicle import Drone
+    drone = Drone(sitl, log=print)
+    drone._set_param("EK3_RNG_USE_HGT", -1)                   # only the source-set switch may bring in the rangefinder
+    drone.takeoff(0.5)
+    drone._set_param("SIM_BARO_DRIFT", 0.04)
+    z0, heights, vzs = drone.z, [], []
+    original_update = drone._update
+    def tracking_update(duration=0.1):
+        original_update(duration)
+        if drone._range_fresh():
+            heights.append(drone.height_m())
+            vzs.append(-drone.climb_ms)
+    drone._update = tracking_update
+    drone.hold(15)
+    drone._update = original_update
+    drone._set_param("SIM_BARO_DRIFT", 0)
+    ekf_drift = abs(drone.z - z0)
+    mean_vz = sum(vzs) / len(vzs)
+    drone.land()
+    print(f"\nEKF height moved {ekf_drift:.2f} m, mean EKF vz {mean_vz:+.3f} m/s; "
+          f"rangefinder height {min(heights):.2f}-{max(heights):.2f} m")
+    assert ekf_drift < 0.15 and abs(mean_vz) < 0.05, "the EKF is still following the drifting barometer"
     assert 0.4 <= min(heights) and max(heights) <= 0.6, f"held {min(heights):.2f}-{max(heights):.2f} m, not 0.5 m"
 
 

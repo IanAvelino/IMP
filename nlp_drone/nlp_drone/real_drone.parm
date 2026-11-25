@@ -24,6 +24,14 @@ EK3_SRC1_VELXY 5
 EK3_SRC1_POSZ 1
 EK3_SRC1_VELZ 0
 EK3_SRC1_YAW 0
+# --- real: EKF source set 2 = the same but height from the MTF-01 rangefinder. The program (vehicle.py) uses set 1
+# (barometer) on the floor, where the MTF-01 is below its 2 cm minimum, and switches to set 2 once airborne: near
+# the floor the barometer's vertical speed is thrown +/-0.2 m/s by prop wash (2026-11-25 tethered flights) ---
+EK3_SRC2_POSXY 0
+EK3_SRC2_VELXY 5
+EK3_SRC2_POSZ 2
+EK3_SRC2_VELZ 0
+EK3_SRC2_YAW 0
 # --- real: height from the MTF-01 rangefinder below 70 % of its range (5.6 m): the barometer drifted by
 # metres indoors and under-read a climb to 1.5 m, so the fence never triggered ---
 EK3_RNG_USE_HGT 70
