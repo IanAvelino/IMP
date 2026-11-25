@@ -19,8 +19,9 @@ class State:
     altitude_m: float = 0.0
 
 
-def validate(commands, state=None):
-    """Return (ok, reasons). Simulates the sequence on a copy of `state`."""
+def validate(commands, state=None, max_altitude=MAX_ALTITUDE_M):
+    """Return (ok, reasons). Simulates the sequence on a copy of `state`. `max_altitude` lowers the
+    ceiling for a particular vehicle (the real drone's untethered tests use 0.5 m)."""
     s = State(**vars(state)) if state else State()
     reasons = []
     if not commands:
@@ -30,8 +31,8 @@ def validate(commands, state=None):
         if c.intent == "takeoff":
             if s.airborne:
                 reasons.append(f"{tag}: already airborne")
-            elif not (MIN_ALTITUDE_M <= p["altitude_m"] <= MAX_ALTITUDE_M):
-                reasons.append(f"{tag}: altitude must be {MIN_ALTITUDE_M}-{MAX_ALTITUDE_M} m")
+            elif not (MIN_ALTITUDE_M <= p["altitude_m"] <= max_altitude):
+                reasons.append(f"{tag}: altitude must be {MIN_ALTITUDE_M}-{max_altitude:g} m")
             s.airborne, s.altitude_m = True, p["altitude_m"]
         elif not s.airborne:
             reasons.append(f"{tag}: drone is not flying - take off first")
@@ -45,8 +46,8 @@ def validate(commands, state=None):
                 s.altitude_m += dist
             elif d == "down":
                 s.altitude_m -= dist
-            if s.altitude_m > MAX_ALTITUDE_M:
-                reasons.append(f"{tag}: would climb to {s.altitude_m:.2f} m (max {MAX_ALTITUDE_M} m)")
+            if s.altitude_m > max_altitude:
+                reasons.append(f"{tag}: would climb to {s.altitude_m:.2f} m (max {max_altitude:g} m)")
             if s.altitude_m < MIN_ALTITUDE_M:
                 reasons.append(f"{tag}: would descend to {s.altitude_m:.2f} m (min {MIN_ALTITUDE_M} m) - use 'land'")
         elif c.intent == "rotate":

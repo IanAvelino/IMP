@@ -16,14 +16,23 @@ FENCE_ALT_MAX 1.5
 FENCE_ACTION 2
 FENCE_ALT_MAX_TP 2
 AVOID_ENABLE 0
-# --- real: no compass, no GPS; EKF3 position from optical flow, height from the barometer ---
+# --- real: no compass, no GPS; EKF3 velocity from optical flow, height from the rangefinder ---
 COMPASS_ENABLE 0
 GPS1_TYPE 0
 EK3_SRC1_POSXY 0
 EK3_SRC1_VELXY 5
-EK3_SRC1_POSZ 1
+EK3_SRC1_POSZ 2
 EK3_SRC1_VELZ 0
 EK3_SRC1_YAW 0
+# --- real: height from the MTF-01 rangefinder below 70 % of its range (5.6 m): the barometer drifted by
+# metres indoors and under-read a climb to 1.5 m, so the fence never triggered ---
+EK3_RNG_USE_HGT 70
+# --- real: 2026-11-25 tethered hover: with the barometer as the height source (POSZ 1) the EKF height crept
+# upward in prop wash while the rangefinder sat at the 0.39 m tether limit, so GUIDED never came back down to
+# 0.3 m. Height now comes from the MTF-01 rangefinder itself (indoors, flat floor, always below 8 m) ---
+# --- real: gentle vertical speeds indoors (default 2.5 m/s up); the 1.5 m overshoot climbed at 0.75 m/s ---
+WP_SPD_UP 0.5
+WP_SPD_DN 0.5
 
 # --- SITL only ---
 SIM_GPS1_ENABLE 0
@@ -35,3 +44,20 @@ RNGFND1_MIN 0
 RNGFND1_MAX 40
 RNGFND1_SCALING 12.12
 RNGFND1_PIN 0
+
+# --- real only, NOT loaded into SITL (its quad model has big props): initial tune for 3" props on 3S,
+# from ArduPilot "Setting the Aircraft up for Tuning". Set on the FC 2026-11-18. The 20 Hz default
+# gyro filter left the attitude control too slow to hold level at lift-off.
+# INS_GYRO_FILTER 80
+# ATC_RAT_RLL_FLTD 40 / ATC_RAT_RLL_FLTT 40 / ATC_RAT_PIT_FLTD 40 / ATC_RAT_PIT_FLTT 40 / ATC_RAT_YAW_FLTT 40
+# ATC_RAT_YAW_FLTE 2
+# INS_ACCEL_FILTER 10
+# MOT_THST_EXPO 0.55
+# MOT_THST_HOVER 0.25
+# MOT_BAT_VOLT_MAX 12.6 / MOT_BAT_VOLT_MIN 9.9
+# Tuning round 1 (2026-11-19), after the hover wobbled +/-10 deg with the rear motors stuck at MOT_SPIN_MIN
+# and climbed to 1.5 m: more room at the bottom of the throttle range (10 % motor test smooth on all four)
+# and ~30 % lower roll/pitch rate gains.
+# MOT_SPIN_MIN 0.10 (was 0.15) / MOT_SPIN_ARM 0.08 (was 0.10)
+# ATC_RAT_RLL_P 0.09 / ATC_RAT_RLL_I 0.09 / ATC_RAT_RLL_D 0.0027 (were 0.135 / 0.135 / 0.0036)
+# ATC_RAT_PIT_P 0.09 / ATC_RAT_PIT_I 0.09 / ATC_RAT_PIT_D 0.0027 (were 0.135 / 0.135 / 0.0036)

@@ -45,6 +45,7 @@ def test_slow_takeoff_hands_over_to_guided(sitl):
     assert takeoff["achieved_alt_m"] >= 0.45
     assert steps[1][1]["final_error_m"] < 0.15
     assert not drone.state().airborne
+    assert drone._param("FS_EKF_THRESH", None) == pytest.approx(0.8)   # EKF failsafe back on after take-off
 
 
 def test_slow_takeoff_lands_if_flow_never_comes(sitl):
@@ -67,6 +68,55 @@ def test_slow_takeoff_lands_if_flow_never_comes(sitl):
     # the lift-off itself can hop past HANDOVER_MAX_ALT_M (SITL's heavier quad hops to ~0.65 m) - what
     # matters is that it turns round and lands, well below the 1.5 m fence
     assert highest < 1.0, f"climbed to {highest:.2f} m without a position"
+
+
+def test_height_ceiling_lands_the_drone(sitl):
+    """max_height_m=0.5: a runaway climb is landed from 0.45 m, and the motors are stopped by 0.65 m."""
+    from nlp_drone.vehicle import Drone, CEILING_KILL_MARGIN_M
+    drone = Drone(sitl, log=lambda *a: None, max_height_m=0.5)
+    drone.takeoff(0.3)
+    highest = 0.0
+    original_update = drone._update
+    def tracking_update(duration=0.1):
+        nonlocal highest
+        original_update(duration)
+        highest = max(highest, drone.height_m())
+    drone._update = tracking_update
+    drone._goto(drone.x, drone.y, drone.z - 0.6, drone.yaw)  # bypass the validator: climb towards 0.9 m
+    with pytest.raises(RuntimeError, match="ceiling") as stopped:
+        drone._wait(lambda: False, 30, "climb past the ceiling")
+    print(f"\n {stopped.value} (highest {highest:.2f} m)")
+    drone._update(3.0)                                       # let the disarm reach us
+    assert not drone.armed
+    assert highest < 0.5 + CEILING_KILL_MARGIN_M + 0.05, f"reached {highest:.2f} m with a 0.5 m ceiling"
+
+
+def test_height_hold_on_rangefinder_despite_ekf_height_drift(sitl):
+    """2026-11-25 on the real drone: the EKF's height settled onto the rangefinder only seconds after lift-off,
+    and a hold that targeted the EKF height sank from 0.38 to 0.08 m. Reproduce an EKF height that drifts
+    (barometer as the only height source, drifting 4 cm/s): the hold must still keep the rangefinder height."""
+    from nlp_drone.vehicle import Drone
+    drone = Drone(sitl, log=lambda *a: None)
+    for name, value in (("EK3_SRC1_POSZ", 1), ("EK3_RNG_USE_HGT", -1)):
+        drone._set_param(name, value)
+    drone._update(5.0)
+    drone.takeoff(0.5)
+    drone._set_param("SIM_BARO_DRIFT", 0.04)
+    z0, heights = drone.z, []
+    original_update = drone._update
+    def tracking_update(duration=0.1):
+        original_update(duration)
+        if drone._range_fresh():
+            heights.append(drone.height_m())
+    drone._update = tracking_update
+    drone.hold(15)
+    drone._update = original_update
+    drone._set_param("SIM_BARO_DRIFT", 0)
+    ekf_drift = abs(drone.z - z0)
+    drone.land()
+    print(f"\nEKF height drifted {ekf_drift:.2f} m; rangefinder height {min(heights):.2f}-{max(heights):.2f} m")
+    assert ekf_drift > 0.3, "the EKF height did not drift - the test is not exercising the height hold"
+    assert 0.4 <= min(heights) and max(heights) <= 0.6, f"held {min(heights):.2f}-{max(heights):.2f} m, not 0.5 m"
 
 
 def test_altitude_fence_blocks_climb_above_ceiling(sitl):

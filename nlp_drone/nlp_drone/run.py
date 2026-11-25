@@ -12,10 +12,17 @@ import time
 from pathlib import Path
 
 from . import sim, stt
+from .vehicle import CEILING_KILL_MARGIN_M, CEILING_LAND_BELOW_M
 from .parser import parse
-from .validator import validate, State
+from .validator import validate, State, MAX_ALTITUDE_M
 
 FLIGHTS = Path(__file__).resolve().parent.parent / "flights"     # telemetry logs of real flights
+REAL_MAX_HEIGHT_M = 0.5        # untethered indoor tests: never above this (rangefinder height)
+
+
+class EmergencyStop(BaseException):
+    """Raised by Ctrl+\\ after the motors are stopped. A BaseException so that nothing on the way out
+    (such as handle()'s Ctrl+C 'hold position' path) treats it as a normal interruption."""
 
 
 def handle(text, drone, log=print):
@@ -26,7 +33,8 @@ def handle(text, drone, log=print):
     if r.errors:
         log(f"  REJECTED: {'; '.join(r.errors)}")
         return None
-    ok, why = validate(r.commands, drone.state() if drone else State())
+    ceiling = getattr(drone, "max_height_m", None) or MAX_ALTITUDE_M
+    ok, why = validate(r.commands, drone.state() if drone else State(), max_altitude=ceiling)
     if not ok:
         log(f"  REJECTED: {'; '.join(why)}")
         return None
@@ -58,6 +66,8 @@ def main():
     ap.add_argument("--connect", default=None, help="MAVLink connection string for a real/remote vehicle")
     ap.add_argument("--dry-run", action="store_true", help="do not connect to any vehicle")
     ap.add_argument("--yes", action="store_true", help="skip the confirmation prompt on a real vehicle")
+    ap.add_argument("--max-height", type=float, default=None,
+                    help="height ceiling in metres, from the rangefinder (default 0.5 on a real drone, none in SITL)")
     ap.add_argument("--viewer", action="store_true", help="open the live 3D viewer in your browser")
     ap.add_argument("--viewer-connect", default=None,
                     help="second MAVLink link for the viewer (default with --sitl: tcp:127.0.0.1:5762)")
@@ -72,14 +82,15 @@ def main():
             if args.sitl:
                 proc, conn, log = sim.start(args.speedup)
                 print(f"SITL started (log: {log})")
-            drone = Drone(conn or sim.CONNECTION)
+            max_height = args.max_height if args.max_height is not None else (None if args.sitl else REAL_MAX_HEIGHT_M)
+            drone = Drone(conn or sim.CONNECTION, max_height_m=max_height)
             print(f"connected: mode {drone.mode}, armed {drone.armed}")
             if not args.sitl:
                 # the FC has no SD card, so record the flight here: everything received, as a .tlog
                 # (opens in Mission Planner / MAVExplorer)
                 FLIGHTS.mkdir(exist_ok=True)
                 tlog = FLIGHTS / time.strftime("%Y%m%d-%H%M%S.tlog")
-                drone.m.setup_logfile(str(tlog))
+                drone.m.logfile = open(tlog, "wb", buffering=0)        # unbuffered: nothing lost if we stop abruptly
                 print(f"telemetry log: {tlog}")
         viewer = None
         if args.viewer:
@@ -97,8 +108,13 @@ def main():
             def emergency_stop(signum, frame):
                 drone.kill()
                 print("\n  EMERGENCY STOP: motors disarmed")
+                raise EmergencyStop()                  # abandon whatever step was running - nothing continues
             signal.signal(signal.SIGQUIT, emergency_stop)
             print("  Ctrl+C = hold position and land | Ctrl+\\ = EMERGENCY motor stop")
+            if drone.max_height_m:
+                print(f"  height ceiling {drone.max_height_m:g} m: commands above it are refused, from "
+                      f"{drone.max_height_m - CEILING_LAND_BELOW_M:g} m it lands, "
+                      f"above {drone.max_height_m + CEILING_KILL_MARGIN_M:g} m the motors stop")
 
         def log(msg):
             print(msg)
@@ -125,6 +141,8 @@ def main():
                 text, dt = stt.timed(model, audio)
                 print(f"  ({model.name}: {dt:.2f} s)")
                 one(text)
+    except EmergencyStop:
+        print("  program stopped after the emergency stop - check the drone before flying again")
     except KeyboardInterrupt:
         print("\nbye")
     finally:

@@ -43,3 +43,13 @@ def test_one_bad_step_rejects_whole_utterance():
 
 def test_nothing_recognised_is_rejected():
     assert check("hello there") == (False, ["no command recognised"])
+
+
+def test_lower_ceiling_for_the_real_drone():
+    """Untethered real-drone tests cap the height at 0.5 m."""
+    assert validate(parse("take off to half a metre").commands, max_altitude=0.5)[0]
+    ok, why = validate(parse("take off to one metre").commands, max_altitude=0.5)
+    assert not ok and "0.3-0.5 m" in why[0]
+    ok, why = validate(parse("go up half a metre").commands, State(airborne=True, altitude_m=0.4),
+                       max_altitude=0.5)
+    assert not ok
