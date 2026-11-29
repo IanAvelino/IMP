@@ -13,14 +13,22 @@ ML = mavutil.mavlink
 POS_TOL_M = 0.10
 YAW_TOL_DEG = 3.0
 CLIMB_FRACTION = 0.95
+# After the slow take-off's hand-over, climb the rest of the way in steps, each re-referenced to the rangefinder
+# (2026-11-29: one 0.14 -> 0.3 m GUIDED target overshot to 0.51 m - the EKF height lagged the climb - and hit the ceiling)
+FINAL_CLIMB_MS = 0.1
 SETTLE_S = 1.0
 HEARTBEAT_S = 1.0       # ArduPilot's GCS failsafe (FS_GCS_ENABLE) fires when these stop for FS_GCS_TIMEOUT
 
 # Slow take-off (GUIDED_NOGPS): the MTF-01's flow camera can't see the floor from its 3 mm ground
 # clearance, so on the ground there is no position estimate and GUIDED refuses to arm. Instead climb
 # level and slowly with no position hold, and hand over to GUIDED once the flow gives a position.
-SLOW_CLIMB_MS = 0.25        # climb rate before the hand-over
-HANDOVER_MIN_ALT_M = 0.12   # don't trust a flow position below this
+CLIMB_RATE_GAIN = 1.0       # climb-rate correction per m/s of rangefinder climb-rate error, after lift-off
+BRAKE_MAX_MS = 0.3          # largest descent rate asked for when braking the climb at the hand-over
+SLOW_CLIMB_MS = 0.15        # climb rate before the hand-over (0.25 actually climbed 0.36 m/s and carried on to 0.44 m
+                            # during the hand-over wait, 2026-11-29)
+HANDOVER_MIN_ALT_M = 0.06   # don't trust a flow position below this (was 0.12; on the launch pad the sensor is
+                            # already 9-14 cm up and has a flow position, and the rate-only climb before the
+                            # hand-over surged to 0.45 m - the EKF under-reads a fast lift-off, 2026-11-29)
 HANDOVER_MAX_ALT_M = 0.40   # still no position by here -> land
 FLIP_LIMIT_DEG = 35.0       # tilt beyond this at any point while armed -> stop the motors
 SLOW_TAKEOFF_TIMEOUT_S = 20
@@ -39,14 +47,15 @@ CEILING_KILL_MARGIN_M = 0.15
 # So the program tracks where the floor is in the EKF's frame (EKF z + rangefinder height, low-pass filtered) and
 # keeps the GUIDED target at floor - requested height, nudging it at most HEIGHT_HOLD_STEP_M at a time.
 HEIGHT_HOLD_DEADBAND_M = 0.03
-HEIGHT_HOLD_STEP_M = 0.02     # per HEIGHT_HOLD_PERIOD_S; 0.05 swung the height 0.12-0.44 m (2026-11-29)
+HEIGHT_HOLD_STEP_M = 0.03     # (was 0.02; too slow for a 0.07 m/s creep from an EKF vz bias, 2026-11-29 18:03)
+# (per HEIGHT_HOLD_PERIOD_S; 0.05 swung the height 0.12-0.44 m, 2026-11-29)
 HEIGHT_HOLD_PERIOD_S = 0.3
 # 2026-11-29: after a prop-wash-corrupted floor phase the EKF vertical speed was biased (+0.07 m/s "sinking" while its
 # height was steady) and GUIDED parked the drone 0.13 m above its target; placing the target at floor - height never
 # corrected that. So the hold now steers by the rangefinder itself: too high -> target down, too low -> target up,
 # within HEIGHT_HOLD_MAX_OFFSET_M of the floor-based target.
-HEIGHT_HOLD_MAX_OFFSET_M = 0.3
-HEIGHT_HOLD_STEADY_MS = 0.08      # only steer while the rangefinder height is steady (not while climbing to it)
+HEIGHT_HOLD_MAX_OFFSET_M = 0.25  # 0.3 wound up while a tether line held the drone high, then it sank to 8 cm (2026-11-29)
+HEIGHT_HOLD_STEADY_MS = 0.2      # only steer while the rangefinder height is steady (not while climbing to it)
 FLOOR_FILTER = 0.2          # per 10 Hz position sample (~0.5 s time constant)
 MIN_VALID_RANGE_M = 0.05    # below this the rangefinder is too close to the floor to trust for the floor estimate
 # Landed but still armed: on 2026-11-25 ArduPilot's land detector never fired after a LAND on the tether, the motors
@@ -84,6 +93,7 @@ EKF_RESET_JUMP_M = 0.15
 FLOOR_SETTLE_TOL_M = 0.03
 FLOOR_SETTLE_WINDOW_S = 0.5
 FLOOR_SETTLE_MAX_S = 3.0
+PAD_GROUND_RANGE_M = 0.03       # resting rangefinder reading at/above this = on a launch pad (valid from the start)
 # A flight controller that has flown since it booted keeps a stale height estimate on the floor (2026-11-29: 0.32 m,
 # then 0.99 m before the next take-offs), and spin-up prop wash plus the rangefinder switch added 0.5-1.3 m more: the
 # 1.5 m altitude fence (measured from the origin) was breached at 9-14 cm and ArduPilot landed the drone by itself.
@@ -366,6 +376,10 @@ class Drone:
         """Hold height (send_hold each 0.1 s) until the EKF height has settled onto the rangefinder (FLOOR_SETTLE_*)."""
         if not self._rangefinder_source_set_available():
             return 0.0
+        if (getattr(self, "range_ground", None) or 0.0) >= PAD_GROUND_RANGE_M:
+            # launch pad: the rangefinder was valid before take-off, so the EKF height never slid - waiting only let the
+            # climb carry on (2026-11-29: 0.9 s here took it from 0.07 to 0.37 m)
+            return 0.0
         t0, floors = time.time(), []
         while time.time() - t0 < FLOOR_SETTLE_MAX_S:
             send_hold()
@@ -585,7 +599,8 @@ class Drone:
             self._cmd(ML.MAV_CMD_COMPONENT_ARM_DISARM, 1)
             self._update(2.0)
         # in GUIDED_NOGPS the thrust field is a climb-rate request: 0.5 = hold, 1.0 = +WP_SPD_UP m/s
-        thrust = 0.5 + SLOW_CLIMB_MS / (2 * self._param("WP_SPD_UP", 2.5))
+        wp_up = self._param("WP_SPD_UP", 2.5)
+        thrust = 0.5 + SLOW_CLIMB_MS / (2 * wp_up)
         yaw = self.yaw
         level = [math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)]        # roll 0, pitch 0, current heading
         ignore_rates = (ML.ATTITUDE_TARGET_TYPEMASK_BODY_ROLL_RATE_IGNORE | ML.ATTITUDE_TARGET_TYPEMASK_BODY_PITCH_RATE_IGNORE |
@@ -595,9 +610,24 @@ class Drone:
         self._drift_v = (0.0, 0.0)
         start_xy = (self.x, self.y)
         armed_t, armed_z, lifted = time.time(), self.z, False
+        rate_ref = {"t": time.time(), "h": height(), "rate": 0.0}
+        def rng_rate():
+            """Climb rate from the rangefinder over >= 0.2 s (the EKF under-reads the climb)."""
+            now, h = time.time(), height()
+            if now - rate_ref["t"] >= 0.2:
+                rate_ref["rate"] = (h - rate_ref["h"]) / (now - rate_ref["t"])
+                rate_ref["t"], rate_ref["h"] = now, h
+            return rate_ref["rate"]
+        def climb_thrust():
+            # 2026-11-29: the climb-rate loop wound up on the pad and the drone shot off it at ~0.5 m/s; from lift-off,
+            # correct the request by the rangefinder's climb rate (faster than SLOW_CLIMB_MS -> ask for less, or descend)
+            if not lifted:
+                return thrust
+            req = SLOW_CLIMB_MS + CLIMB_RATE_GAIN * (SLOW_CLIMB_MS - rng_rate())
+            return 0.5 + max(-BRAKE_MAX_MS, min(2 * SLOW_CLIMB_MS, req)) / (2 * wp_up)
         while True:
             self.m.mav.set_attitude_target_send(0, self.m.target_system, self.m.target_component, ignore_rates,
-                                                self._damped_attitude(yaw), 0, 0, 0, thrust)
+                                                self._damped_attitude(yaw), 0, 0, 0, climb_thrust())
             self._update(0.1)
             self._check_upright()
             if (self.source_set != RANGEFINDER_SOURCE_SET and self._rangefinder_source_set_available()
@@ -609,6 +639,7 @@ class Drone:
             self._check_still_in_control(("GUIDED_NOGPS",))
             if not lifted and self._range_fresh() and height() >= LIFTOFF_HEIGHT_M:
                 lifted = True
+                rate_ref.update(t=time.time(), h=height(), rate=0.0)
                 self.log(f"  lift-off after {time.time() - armed_t:.1f} s; EKF height moved {armed_z - self.z:+.2f} m "
                          "on the floor")
             if height() >= HANDOVER_MIN_ALT_M and self.ekf_flags & EKF_HAS_POS_REL:
@@ -631,8 +662,13 @@ class Drone:
                 self._update(0.1)
                 self._check_upright()
             self.floor_z = None
+        # brake: the EKF under-reads the climb (2026-11-29: asked 0.15 m/s, climbed ~0.3 m/s and carried on to 0.42 m
+        # during this wait), so ask for a descent as fast as the rangefinder shows it still rising
+        def brake_thrust():
+            return 0.5 - min(BRAKE_MAX_MS, max(0.0, rng_rate())) / (2 * wp_up)
         self._wait_ekf_height_settled(lambda: self.m.mav.set_attitude_target_send(
-            0, self.m.target_system, self.m.target_component, ignore_rates, self._damped_attitude(yaw), 0, 0, 0, 0.5))
+            0, self.m.target_system, self.m.target_component, ignore_rates, self._damped_attitude(yaw), 0, 0, 0,
+            brake_thrust()))
         # Hold this height and keep asking: ArduPilot refuses GUIDED ("requires position") while the EKF
         # failsafe raised on the floor is still active, and it clears a moment after the flow starts.
         end = time.time() + HANDOVER_RETRY_S
@@ -649,12 +685,18 @@ class Drone:
                 self._check_upright()
                 if self.mode == "GUIDED":
                     break
+        x, y, yaw = self.x, self.y, self.yaw
+        h_cmd = height()
+        while True:          # up in steps, or straight to the target if already above it (never from floor_z)
+            h_cmd = min(altitude_m, h_cmd + FINAL_CLIMB_MS * HEIGHT_HOLD_PERIOD_S) if h_cmd < altitude_m else altitude_m
+            self._goto(x, y, self.z - (h_cmd - height()), yaw)          # NED: further up is more negative
+            step_end = time.time() + HEIGHT_HOLD_PERIOD_S
+            self._wait(lambda: time.time() >= step_end, 2, "climb after the slow take-off")
+            if h_cmd >= altitude_m:
+                break
         self.target_height = altitude_m                                   # from here the height hold keeps it there
-        target_z = self._z_for_height(altitude_m)
-        if target_z is None:
-            target_z = self.z - (altitude_m - height())                   # NED: further up is more negative
-        self._goto(self.x, self.y, target_z, self.yaw)
-        self._wait(lambda: height() >= CLIMB_FRACTION * altitude_m, 30, "climb after the slow take-off")
+        self._wait(lambda: abs(height() - altitude_m) <= (1 - CLIMB_FRACTION) * altitude_m + 0.03, 10,
+                   "climb after the slow take-off")
         return {"target_alt_m": altitude_m, "achieved_alt_m": round(height(), 3),
                 "slow_takeoff": True, "handover_alt_m": round(handover_alt, 3), "takeoff_drift_m": round(drift, 3)}
 

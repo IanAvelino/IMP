@@ -275,3 +275,9 @@ def test_height_hold_does_not_wind_up_while_climbing():
     d._hh_prev = (time.time() - 0.3, 0.10)               # climbing 0.33 m/s towards the target
     d._height_hold()
     assert not d.sent
+
+
+def test_no_settle_wait_from_a_launch_pad():
+    d = settling_drone(slide_s=30, slide_m=3.0)           # would never settle...
+    d.range_ground = 0.09                                 # ...but the rangefinder was valid on the pad
+    assert d._wait_ekf_height_settled(lambda: None) == 0.0
