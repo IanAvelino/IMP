@@ -222,3 +222,56 @@ def test_take_off_refused_with_a_stale_floor_height():
     d.ensure_origin = d._use_source_set = d._update = lambda *a: None
     with pytest.raises(RuntimeError, match="restart it"):
         d.takeoff(0.3)
+
+
+def test_hold_keeps_the_move_target():
+    """2026-11-29: hold after a move re-targeted the current position (7.8 cm short) instead of the move's target."""
+    d = Drone.__new__(Drone)
+    d.x, d.y, d.z, d.yaw, d.target_height, d.floor_z = 0.12, 0.0, -0.3, 0.0, None, None
+    d._tgt, sent = (0.2, 0.0, -0.3, 0.0), []
+    d._goto = lambda x, y, z, yaw: sent.append((x, y, z, yaw))
+    d.hold(0)
+    assert sent == [(0.2, 0.0, -0.3, 0.0)]
+    d._tgt = None                                         # nothing commanded yet: hold where it is
+    d.hold(0)
+    assert sent[-1] == (0.12, 0.0, -0.3, 0.0)
+
+
+def hh_drone(height):
+    d = Drone.__new__(Drone)
+    d.target_height, d._rotating, d.mode, d._hh_t = 0.3, False, "GUIDED", 0.0
+    d.range_m, d.range_t, d.floor_z = height, time.time(), 0.27
+    d.height_m = lambda: height
+    d._tgt, d.sent = (0.0, 0.0, -0.03, 0.0), []
+    d._goto = lambda x, y, z, yaw: (d.sent.append(z), setattr(d, "_tgt", (x, y, z, yaw)))
+    d._hh_prev = (time.time() - 0.3, height)              # steady at this height for the last 0.3 s
+    return d
+
+
+def test_height_hold_steers_by_the_rangefinder():
+    """2026-11-29: GUIDED sat 0.13 m above a correctly placed target (EKF vz bias): the hold must lower the target."""
+    d = hh_drone(0.43)
+    d._height_hold()
+    assert d.sent == [pytest.approx(-0.03 + vehicle.HEIGHT_HOLD_STEP_M)]      # NED: + = lower
+    d = hh_drone(0.20)                                    # too low: target up
+    d._height_hold()
+    assert d.sent[0] < -0.03
+    d = hh_drone(0.31)                                    # within the deadband: leave it
+    d._height_hold()
+    assert not d.sent
+
+
+def test_height_hold_correction_is_bounded():
+    d = hh_drone(1.0)
+    for _ in range(20):
+        d._hh_t, d._hh_prev = 0.0, (time.time() - 0.3, 1.0)
+        d._height_hold()
+    base = 0.27 - 0.3
+    assert d._tgt[2] == pytest.approx(base + vehicle.HEIGHT_HOLD_MAX_OFFSET_M)
+
+
+def test_height_hold_does_not_wind_up_while_climbing():
+    d = hh_drone(0.20)
+    d._hh_prev = (time.time() - 0.3, 0.10)               # climbing 0.33 m/s towards the target
+    d._height_hold()
+    assert not d.sent

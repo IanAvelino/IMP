@@ -38,9 +38,15 @@ CEILING_KILL_MARGIN_M = 0.15
 # settles onto the rangefinder a few seconds after lift-off - the drone sank from 0.38 to 0.08 m during a hold).
 # So the program tracks where the floor is in the EKF's frame (EKF z + rangefinder height, low-pass filtered) and
 # keeps the GUIDED target at floor - requested height, nudging it at most HEIGHT_HOLD_STEP_M at a time.
-HEIGHT_HOLD_DEADBAND_M = 0.02
-HEIGHT_HOLD_STEP_M = 0.05
+HEIGHT_HOLD_DEADBAND_M = 0.03
+HEIGHT_HOLD_STEP_M = 0.02     # per HEIGHT_HOLD_PERIOD_S; 0.05 swung the height 0.12-0.44 m (2026-11-29)
 HEIGHT_HOLD_PERIOD_S = 0.3
+# 2026-11-29: after a prop-wash-corrupted floor phase the EKF vertical speed was biased (+0.07 m/s "sinking" while its
+# height was steady) and GUIDED parked the drone 0.13 m above its target; placing the target at floor - height never
+# corrected that. So the hold now steers by the rangefinder itself: too high -> target down, too low -> target up,
+# within HEIGHT_HOLD_MAX_OFFSET_M of the floor-based target.
+HEIGHT_HOLD_MAX_OFFSET_M = 0.3
+HEIGHT_HOLD_STEADY_MS = 0.08      # only steer while the rangefinder height is steady (not while climbing to it)
 FLOOR_FILTER = 0.2          # per 10 Hz position sample (~0.5 s time constant)
 MIN_VALID_RANGE_M = 0.05    # below this the rangefinder is too close to the floor to trust for the floor estimate
 # Landed but still armed: on 2026-11-25 ArduPilot's land detector never fired after a LAND on the tether, the motors
@@ -53,6 +59,9 @@ MIN_VALID_RANGE_M = 0.05    # below this the rangefinder is too close to the flo
 # Set 1 also has NO optical flow: on the floor the MTF-01 sits at 0-2 cm, and when it read 2 cm the EKF fused the
 # flow from there and its height estimate swung +/-0.45 m on a still drone (evening 2026-11-25). Set 2 (flow velocity
 # + rangefinder height) is selected as soon as the rangefinder shows the drone FLOW_SOURCE_MIN_HEIGHT_M up.
+# 2026-11-29: the slow take-off now selects set 2 on the floor just before arming instead (the barometer read 1.3 m high
+# in spin-up prop wash); set 1 stays for the disarmed drone and the pre-flight check, and the switch at
+# FLOW_SOURCE_MIN_HEIGHT_M remains as a fallback.
 BARO_SOURCE_SET, RANGEFINDER_SOURCE_SET = 1, 2
 FLOW_SOURCE_MIN_HEIGHT_M = 0.06   # just above RNGFND1_MIN (0.05 m), so the EKF accepts the rangefinder at once
 # Drift damping in the slow take-off: until the hand-over nothing holds position (GUIDED_NOGPS holds attitude only),
@@ -80,6 +89,7 @@ FLOOR_SETTLE_MAX_S = 3.0
 # 1.5 m altitude fence (measured from the origin) was breached at 9-14 cm and ArduPilot landed the drone by itself.
 # Refuse to take off until it has been restarted.
 STALE_FLOOR_HEIGHT_M = 0.15
+LIFTOFF_HEIGHT_M = 0.03          # rangefinder height that counts as off the floor (for the log)
 GROUND_HEIGHT_M = 0.05
 GROUND_DISARM_S = 3.0
 # ...or, in LAND, resting still and low with the motors at idle: on 2026-11-25 (evening) the drone came to rest
@@ -383,16 +393,25 @@ class Drone:
 
     def _height_hold(self):
         """Keep the GUIDED target at the requested rangefinder height (see HEIGHT_HOLD_* above)."""
-        if (self.target_height is None or self._tgt is None or self.floor_z is None or self._rotating
+        if (self.target_height is None or self._tgt is None or self._rotating
                 or self.mode != "GUIDED" or not self._range_fresh()
                 or time.time() - self._hh_t < HEIGHT_HOLD_PERIOD_S):
             return
+        now, h = time.time(), self.height_m()
+        prev, self._hh_prev = getattr(self, "_hh_prev", None), (now, h)
+        if prev is None or now - prev[0] > 2.0 or abs(h - prev[1]) / max(now - prev[0], 1e-3) > HEIGHT_HOLD_STEADY_MS:
+            return                                             # still climbing/descending to it: no correction
         x, y, z, yaw = self._tgt
-        dz = self._z_for_height(self.target_height) - z
+        dz = h - self.target_height                            # + = too high: NED, so the target z goes up (down)
         if abs(dz) < HEIGHT_HOLD_DEADBAND_M:
             return
-        self._hh_t = time.time()
-        self._goto(x, y, z + max(-HEIGHT_HOLD_STEP_M, min(HEIGHT_HOLD_STEP_M, dz)), yaw)
+        self._hh_t = now
+        new_z = z + max(-HEIGHT_HOLD_STEP_M, min(HEIGHT_HOLD_STEP_M, dz))
+        base = self._z_for_height(self.target_height)
+        if base is not None:
+            new_z = max(base - HEIGHT_HOLD_MAX_OFFSET_M, min(base + HEIGHT_HOLD_MAX_OFFSET_M, new_z))
+        if new_z != z:
+            self._goto(x, y, new_z, yaw)
 
     def _goto(self, x, y, z, yaw):
         mask = (ML.POSITION_TARGET_TYPEMASK_VX_IGNORE | ML.POSITION_TARGET_TYPEMASK_VY_IGNORE |
@@ -464,6 +483,7 @@ class Drone:
         self.floor_z = None                              # the EKF height may have been reset: re-learn the floor
 
     def takeoff(self, altitude_m):
+        self._tgt = None                                 # nothing left over from an earlier flight
         self.ensure_origin()
         self._use_source_set(BARO_SOURCE_SET)            # steady on the floor
         self._update(1.0)
@@ -552,6 +572,11 @@ class Drone:
         return self._quaternion(roll, pitch, yaw)
 
     def _slow_takeoff_inner(self, altitude_m):
+        # Rangefinder height from the floor up (2026-11-29: in spin-up prop wash the barometer read 1.3 m high, the
+        # climb-rate control saw "climbing" and cut the throttle, the drone sat 4 s then leapt off the floor). On the
+        # ground the MTF-01 is below its 2 cm minimum and the EKF fuses a fixed on-ground range instead
+        # (AP_NavEKF3_Measurements.cpp readRangeFinder), so its height stays put whatever the prop wash does.
+        self._use_source_set(RANGEFINDER_SOURCE_SET)
         self.set_mode("GUIDED_NOGPS")
         end = time.time() + 30
         while not self.armed:
@@ -569,6 +594,7 @@ class Drone:
         end = time.time() + SLOW_TAKEOFF_TIMEOUT_S
         self._drift_v = (0.0, 0.0)
         start_xy = (self.x, self.y)
+        armed_t, armed_z, lifted = time.time(), self.z, False
         while True:
             self.m.mav.set_attitude_target_send(0, self.m.target_system, self.m.target_component, ignore_rates,
                                                 self._damped_attitude(yaw), 0, 0, 0, thrust)
@@ -581,6 +607,10 @@ class Drone:
                 self.floor_z = None
                 self.log(f"  {height():.2f} m: sensors: optical flow + rangefinder height")
             self._check_still_in_control(("GUIDED_NOGPS",))
+            if not lifted and self._range_fresh() and height() >= LIFTOFF_HEIGHT_M:
+                lifted = True
+                self.log(f"  lift-off after {time.time() - armed_t:.1f} s; EKF height moved {armed_z - self.z:+.2f} m "
+                         "on the floor")
             if height() >= HANDOVER_MIN_ALT_M and self.ekf_flags & EKF_HAS_POS_REL:
                 break
             if height() >= HANDOVER_MAX_ALT_M:
@@ -636,15 +666,18 @@ class Drone:
         ty = self.y + distance_m * (fwd * s + right * c)
         if self.target_height is not None:
             self.target_height -= distance_m * down     # up/down moves change the held height
-        tz = self._z_for_height(self.target_height) if self.target_height is not None else None
-        if tz is None:
-            tz = self.z + distance_m * down
+        if self._tgt is not None:                       # keep the height hold's correction
+            tz = self._tgt[2] + distance_m * down
+        else:
+            tz = self._z_for_height(self.target_height) if self.target_height is not None else None
+            if tz is None:
+                tz = self.z + distance_m * down
         start, yaw = (self.x, self.y, self.z), self.yaw
         self._goto(tx, ty, tz, yaw)
         # the height hold may nudge the target's z, so measure against the latest target
         self._wait(lambda: self._dist(*self._tgt[:3]) < POS_TOL_M, 15 + 8 * distance_m, f"move {direction}")
         self._update(SETTLE_S)                         # let it settle before measuring accuracy
-        return {"target_m": distance_m, "achieved_m": round(math.dist(start, (self.x, self.y, self.z)), 3),
+        return {"target_m": distance_m, "achieved_m": round(math.dist(start, (self.x, self.y, self.z)) if down else math.dist(start[:2], (self.x, self.y)), 3),
                 "final_error_m": round(self._dist(*self._tgt[:3]), 3),
                 "heading_drift_deg": round(math.degrees(abs(math.atan2(math.sin(self.yaw - yaw), math.cos(self.yaw - yaw)))), 1)}
 
@@ -669,7 +702,12 @@ class Drone:
 
     def hold(self, seconds=None):
         z = self._z_for_height(self.target_height) if self.target_height is not None else None
-        self._goto(self.x, self.y, self.z if z is None else z, self.yaw)
+        # keep holding the last target (2026-11-29: a hold right after "move forward 0.2 m" re-targeted wherever the
+        # drone was when the move counted as done, 7.8 cm short, so it never finished the move)
+        if self._tgt is not None:                       # keep the target (and the height hold's correction)
+            self._goto(*self._tgt)
+        else:
+            self._goto(self.x, self.y, self.z if z is None else z, self.yaw)
         end = time.time() + (seconds or 0)
         while time.time() < end:                       # in short slices so flip protection keeps running
             self._update(min(0.2, max(0.0, end - time.time())))
@@ -678,7 +716,7 @@ class Drone:
         return {"held_s": seconds or 0}
 
     def land(self):
-        self.target_height = None
+        self.target_height, self._tgt = None, None
         self.set_mode("LAND")
         self._wait_disarmed(LAND_TIMEOUT_S, "landing and disarm")
         self._use_source_set(BARO_SOURCE_SET)
