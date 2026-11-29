@@ -157,3 +157,44 @@ def test_real_movement_is_not_a_reset():
     d._check_ekf_reset(_pos(10.1, -0.35, vz=-0.5))   # climbing 0.5 m/s: the step matches the velocity
     d._check_ekf_reset(_pos(12.0, -1.30, vz=-0.5))   # 1.9 s link gap: not judged
     assert d._tgt[2] == -0.3 and not d.sent and d.floor_z == 0.0
+
+
+# ---------- hand-over waits for the EKF height to settle (2026-11-29: it slid 0.25 m over ~2 s after the switch) ----------
+def settling_drone(slide_s, slide_m=0.25):
+    d = Drone.__new__(Drone)
+    d.log, d.floor_z, d.sends = (lambda *a: None), -0.2, 0
+    d._rng_src2, d.range_t, d.range_m = True, time.time(), 0.13
+    t0 = time.time()
+    d.height_m = lambda: 0.13                              # holding height: the rangefinder stays put...
+    def update(duration=0.1):
+        time.sleep(min(duration, 0.05))
+        d.range_t = time.time()
+        frac = min(1.0, (time.time() - t0) / slide_s) if slide_s else 1.0
+        d.z = -0.45 + slide_m * frac - 0.13               # ...while the EKF z slides onto it, then stops
+    d._update, d._check_upright = update, (lambda: None)
+    update()
+    return d
+
+
+def test_handover_waits_while_the_ekf_height_slides():
+    d = settling_drone(slide_s=1.5)
+    waited = d._wait_ekf_height_settled(lambda: None)
+    assert 1.5 <= waited < vehicle.FLOOR_SETTLE_MAX_S, f"handed over after {waited:.1f} s, during the slide"
+    assert d.floor_z is None                              # the floor is learned afresh from the settled height
+
+
+def test_handover_does_not_wait_when_already_settled():
+    d = settling_drone(slide_s=0)
+    assert d._wait_ekf_height_settled(lambda: None) < 1.0
+
+
+def test_handover_wait_is_capped():
+    d = settling_drone(slide_s=30, slide_m=3.0)           # never settles
+    waited = d._wait_ekf_height_settled(lambda: None)
+    assert vehicle.FLOOR_SETTLE_MAX_S <= waited < vehicle.FLOOR_SETTLE_MAX_S + 0.5
+
+
+def test_handover_wait_stops_if_still_climbing():
+    d = settling_drone(slide_s=30, slide_m=3.0)
+    d.height_m = lambda: 0.45                             # above HANDOVER_MAX_ALT_M: hand over now, don't abort
+    assert d._wait_ekf_height_settled(lambda: None) < 0.5

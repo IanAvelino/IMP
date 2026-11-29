@@ -68,6 +68,13 @@ SOURCE_SWITCH_SETTLE_S = 0.6
 # the EKF frame, so it was left ~1 m too high and the drone climbed to the ceiling. A step between two position samples
 # that the EKF's own velocity can't explain is a reset: the target and the floor estimate are moved by the same step.
 EKF_RESET_JUMP_M = 0.15
+# ...but with EK3_RNG_M_NSE 0.1 the EKF slides onto the rangefinder over ~2 s instead (2026-11-29: the floor it implied
+# moved 0.25 m after the switch, 0.15 m of it after the hand-over, so "0.3 m" became 0.45 m and it hit the ceiling).
+# So the hand-over to GUIDED waits, holding height in GUIDED_NOGPS, until the floor the EKF implies (EKF z + rangefinder)
+# is steady: it moves less than FLOOR_SETTLE_TOL_M within FLOOR_SETTLE_WINDOW_S, or FLOOR_SETTLE_MAX_S has passed.
+FLOOR_SETTLE_TOL_M = 0.03
+FLOOR_SETTLE_WINDOW_S = 0.5
+FLOOR_SETTLE_MAX_S = 3.0
 GROUND_HEIGHT_M = 0.05
 GROUND_DISARM_S = 3.0
 # ...or, in LAND, resting still and low with the motors at idle: on 2026-11-25 (evening) the drone came to rest
@@ -328,6 +335,30 @@ class Drone:
                 self._tgt = (x + dx, y + dy, z + dz, yaw)
         self.log(f"  EKF position reset ({dx:+.2f}, {dy:+.2f}, {dz:+.2f} m): target moved with it")
 
+    def _wait_ekf_height_settled(self, send_hold):
+        """Hold height (send_hold each 0.1 s) until the EKF height has settled onto the rangefinder (FLOOR_SETTLE_*)."""
+        if not self._rangefinder_source_set_available():
+            return 0.0
+        t0, floors = time.time(), []
+        while time.time() - t0 < FLOOR_SETTLE_MAX_S:
+            send_hold()
+            self._update(0.1)
+            self._check_upright()
+            if self.height_m() >= HANDOVER_MAX_ALT_M:     # still rising: GUIDED (with a position) holds it better
+                self.log(f"  {self.height_m():.2f} m while waiting for the EKF height - handing over now")
+                break
+            now = time.time()
+            if self._range_fresh() and self.height_m() >= MIN_VALID_RANGE_M:
+                floors.append((now, self.z + self.height_m()))
+            recent = [f for t, f in floors if t >= now - FLOOR_SETTLE_WINDOW_S]
+            if (floors and floors[0][0] <= now - FLOOR_SETTLE_WINDOW_S and len(recent) >= 3
+                    and max(recent) - min(recent) < FLOOR_SETTLE_TOL_M):
+                break
+        waited = time.time() - t0
+        self.floor_z = None                              # learn the floor afresh from the settled EKF height
+        self.log(f"  EKF height settled on the rangefinder after {waited:.1f} s")
+        return waited
+
     def _z_for_height(self, height):
         """EKF z that puts the drone `height` above the floor, or None if the floor isn't known yet."""
         return None if self.floor_z is None else self.floor_z - height
@@ -549,6 +580,8 @@ class Drone:
                 self._update(0.1)
                 self._check_upright()
             self.floor_z = None
+        self._wait_ekf_height_settled(lambda: self.m.mav.set_attitude_target_send(
+            0, self.m.target_system, self.m.target_component, ignore_rates, self._damped_attitude(yaw), 0, 0, 0, 0.5))
         # Hold this height and keep asking: ArduPilot refuses GUIDED ("requires position") while the EKF
         # failsafe raised on the floor is still active, and it clears a moment after the flow starts.
         end = time.time() + HANDOVER_RETRY_S
