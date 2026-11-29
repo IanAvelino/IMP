@@ -75,6 +75,11 @@ EKF_RESET_JUMP_M = 0.15
 FLOOR_SETTLE_TOL_M = 0.03
 FLOOR_SETTLE_WINDOW_S = 0.5
 FLOOR_SETTLE_MAX_S = 3.0
+# A flight controller that has flown since it booted keeps a stale height estimate on the floor (2026-11-29: 0.32 m,
+# then 0.99 m before the next take-offs), and spin-up prop wash plus the rangefinder switch added 0.5-1.3 m more: the
+# 1.5 m altitude fence (measured from the origin) was breached at 9-14 cm and ArduPilot landed the drone by itself.
+# Refuse to take off until it has been restarted.
+STALE_FLOOR_HEIGHT_M = 0.15
 GROUND_HEIGHT_M = 0.05
 GROUND_DISARM_S = 3.0
 # ...or, in LAND, resting still and low with the motors at idle: on 2026-11-25 (evening) the drone came to rest
@@ -335,6 +340,18 @@ class Drone:
                 self._tgt = (x + dx, y + dy, z + dz, yaw)
         self.log(f"  EKF position reset ({dx:+.2f}, {dy:+.2f}, {dz:+.2f} m): target moved with it")
 
+    def _check_still_in_control(self, modes):
+        """During the slow take-off: stop if the flight controller disarmed or took over (a fence or failsafe LAND).
+        Never switch it back to GUIDED over its own LAND."""
+        if not self.armed:
+            raise RuntimeError(f"disarmed during the slow take-off (last vehicle message: {self.last_text!r})")
+        if self.mode is not None and self.mode not in modes:
+            mode = self.mode
+            if mode == "LAND":
+                self._wait_disarmed(LAND_TIMEOUT_S, "the flight controller's own landing")
+            raise RuntimeError(f"the flight controller switched to {mode} during the slow take-off "
+                               f"(last vehicle message: {self.last_text!r})")
+
     def _wait_ekf_height_settled(self, send_hold):
         """Hold height (send_hold each 0.1 s) until the EKF height has settled onto the rangefinder (FLOOR_SETTLE_*)."""
         if not self._rangefinder_source_set_available():
@@ -344,6 +361,7 @@ class Drone:
             send_hold()
             self._update(0.1)
             self._check_upright()
+            self._check_still_in_control(("GUIDED_NOGPS",))
             if self.height_m() >= HANDOVER_MAX_ALT_M:     # still rising: GUIDED (with a position) holds it better
                 self.log(f"  {self.height_m():.2f} m while waiting for the EKF height - handing over now")
                 break
@@ -449,6 +467,10 @@ class Drone:
         self.ensure_origin()
         self._use_source_set(BARO_SOURCE_SET)            # steady on the floor
         self._update(1.0)
+        if not self.armed and abs(self.z) > STALE_FLOOR_HEIGHT_M:
+            raise RuntimeError(f"the flight controller's height estimate reads {-self.z:+.2f} m on the floor (left over "
+                               "from an earlier flight) - restart it: unplug and replug the battery, wait ~1 min, "
+                               "then run tools/preflight.py")
         if self.slow_takeoff or (self.slow_takeoff is None and self.no_gps and not self.ekf_flags & EKF_HAS_POS_PRED):
             return self._slow_takeoff(altitude_m)
         self.arm()
@@ -558,8 +580,7 @@ class Drone:
                 self.source_set = RANGEFINDER_SOURCE_SET
                 self.floor_z = None
                 self.log(f"  {height():.2f} m: sensors: optical flow + rangefinder height")
-            if not self.armed:
-                raise RuntimeError(f"disarmed during the slow take-off (last vehicle message: {self.last_text!r})")
+            self._check_still_in_control(("GUIDED_NOGPS",))
             if height() >= HANDOVER_MIN_ALT_M and self.ekf_flags & EKF_HAS_POS_REL:
                 break
             if height() >= HANDOVER_MAX_ALT_M:
@@ -586,6 +607,7 @@ class Drone:
         # failsafe raised on the floor is still active, and it clears a moment after the flow starts.
         end = time.time() + HANDOVER_RETRY_S
         while self.mode != "GUIDED":
+            self._check_still_in_control(("GUIDED_NOGPS", "GUIDED"))
             if time.time() > end:
                 self._abort_slow_takeoff(f"GUIDED refused for {HANDOVER_RETRY_S} s after the hand-over "
                                          f"(last vehicle message: {self.last_text!r})", level)

@@ -23,6 +23,7 @@ GYRO_LIMIT_DPS = 1.0        # mean rate while still; bigger = gyro offsets wrong
 YAW_DRIFT_LIMIT_DPM = 5.0   # deg per minute of yaw drift while still (no compass: yaw is pure gyro)
 SAMPLE_S = 10
 VZ_LIMIT_MS = 0.05          # EKF vertical speed while still: more = the EKF has no usable height on the ground
+STALE_FLOOR_HEIGHT_M = 0.15  # EKF height on the floor further from 0 = left over from an earlier flight (vehicle.py)
 
 # value expected on the FC (tuning rounds 1-2 + safety settings), with a tolerance
 EXPECTED = {
@@ -164,6 +165,12 @@ def main():
         if not ok:
             problems.append(f"EKF height drifting while still ({vz:+.3f} m/s, {-dz:+.2f} m in {SAMPLE_S} s) - "
                             "(barometer still warming up, or no valid height source on the ground)")
+        z = statistics.mean(v for v, _ in vert)
+        ok = abs(z) < STALE_FLOOR_HEIGHT_M
+        print(f"  {'OK ' if ok else 'BAD'}  EKF height on the floor {-z:+.2f} m" + ("" if ok else
+              "   (left over from an earlier flight: unplug and replug the battery, wait ~1 min, run this again)"))
+        if not ok:
+            problems.append(f"stale EKF height {-z:+.2f} m on the floor - restart the flight controller")
     else:
         print("  ??   too few LOCAL_POSITION_NED messages"); problems.append("no EKF position data")
 

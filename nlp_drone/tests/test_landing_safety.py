@@ -163,6 +163,7 @@ def test_real_movement_is_not_a_reset():
 def settling_drone(slide_s, slide_m=0.25):
     d = Drone.__new__(Drone)
     d.log, d.floor_z, d.sends = (lambda *a: None), -0.2, 0
+    d.armed, d.mode, d.last_text = True, "GUIDED_NOGPS", ""
     d._rng_src2, d.range_t, d.range_m = True, time.time(), 0.13
     t0 = time.time()
     d.height_m = lambda: 0.13                              # holding height: the rangefinder stays put...
@@ -198,3 +199,26 @@ def test_handover_wait_stops_if_still_climbing():
     d = settling_drone(slide_s=30, slide_m=3.0)
     d.height_m = lambda: 0.45                             # above HANDOVER_MAX_ALT_M: hand over now, don't abort
     assert d._wait_ekf_height_settled(lambda: None) < 0.5
+
+
+def test_fence_landing_during_the_handover_wait_stops_the_take_off(monkeypatch):
+    """2026-11-29: the altitude fence switched to LAND during the wait; the program must not carry on (or switch the
+    drone back to GUIDED over ArduPilot's own landing)."""
+    d = settling_drone(slide_s=30, slide_m=3.0)
+    landed = []
+    d._wait_disarmed = lambda timeout, what, each=None: landed.append(what)
+    d.mode = "LAND"
+    with pytest.raises(RuntimeError, match="switched to LAND"):
+        d._wait_ekf_height_settled(lambda: None)
+    assert landed                                         # waited for ArduPilot's landing to finish
+    d.mode, d.armed = "GUIDED_NOGPS", False
+    with pytest.raises(RuntimeError, match="disarmed"):
+        d._wait_ekf_height_settled(lambda: None)
+
+
+def test_take_off_refused_with_a_stale_floor_height():
+    d = Drone.__new__(Drone)
+    d.armed, d.z, d.source_set, d.floor_z = False, -0.99, 1, None
+    d.ensure_origin = d._use_source_set = d._update = lambda *a: None
+    with pytest.raises(RuntimeError, match="restart it"):
+        d.takeoff(0.3)
