@@ -66,11 +66,15 @@ HEIGHT_HOLD_DEADBAND_M = 0.03
 HEIGHT_HOLD_STEP_M = 0.03     # (was 0.02; too slow for a 0.07 m/s creep from an EKF vz bias, 2026-11-29 18:03)
 # (per HEIGHT_HOLD_PERIOD_S; 0.05 swung the height 0.12-0.44 m, 2026-11-29)
 HEIGHT_HOLD_PERIOD_S = 0.3
+HEIGHT_HOLD_LEAD_S = 0.8         # steer on where the height is heading (rangefinder rate x this): GUIDED lags ~1 s, and
+                                 # steering on the height alone still swung it 0.22-0.44 m (2026-11-29 20:10)
+HEIGHT_HOLD_GAIN = 0.2           # target moves this fraction of the height error per period (capped at the step): fixed
+                                 # 3 cm steps against GUIDED's ~1 s lag swung the height 0.17-0.41 m (2026-11-29 19:55)
 # 2026-11-29: after a prop-wash-corrupted floor phase the EKF vertical speed was biased (+0.07 m/s "sinking" while its
 # height was steady) and GUIDED parked the drone 0.13 m above its target; placing the target at floor - height never
 # corrected that. So the hold now steers by the rangefinder itself: too high -> target down, too low -> target up,
 # within HEIGHT_HOLD_MAX_OFFSET_M of the floor-based target.
-HEIGHT_HOLD_MAX_OFFSET_M = 0.25  # 0.3 wound up while a tether line held the drone high, then it sank to 8 cm (2026-11-29)
+HEIGHT_HOLD_MAX_OFFSET_M = 0.12  # 0.3 wound up while a tether line held the drone high, then it sank to 8 cm (2026-11-29)
 HEIGHT_HOLD_STEADY_MS = 0.2      # only steer while the rangefinder height is steady (not while climbing to it)
 FLOOR_FILTER = 0.2          # per 10 Hz position sample (~0.5 s time constant)
 MIN_VALID_RANGE_M = 0.05    # below this the rangefinder is too close to the floor to trust for the floor estimate
@@ -109,6 +113,7 @@ EKF_RESET_JUMP_M = 0.15
 FLOOR_SETTLE_TOL_M = 0.03
 FLOOR_SETTLE_WINDOW_S = 0.5
 FLOOR_SETTLE_MAX_S = 3.0
+PAD_TAKEOFF = True               # from a launch pad, use ArduPilot's GUIDED take-off (see _pad_takeoff)
 PAD_GROUND_RANGE_M = 0.03       # resting rangefinder reading at/above this = on a launch pad (valid from the start)
 # A flight controller that has flown since it booted keeps a stale height estimate on the floor (2026-11-29: 0.32 m,
 # then 0.99 m before the next take-offs), and spin-up prop wash plus the rangefinder switch added 0.5-1.3 m more: the
@@ -432,11 +437,12 @@ class Drone:
         if prev is None or now - prev[0] > 2.0 or abs(h - prev[1]) / max(now - prev[0], 1e-3) > HEIGHT_HOLD_STEADY_MS:
             return                                             # still climbing/descending to it: no correction
         x, y, z, yaw = self._tgt
-        dz = h - self.target_height                            # + = too high: NED, so the target z goes up (down)
+        rate = (h - prev[1]) / max(now - prev[0], 1e-3)
+        dz = h + HEIGHT_HOLD_LEAD_S * rate - self.target_height   # + = (heading) too high: the target z goes up (down)
         if abs(dz) < HEIGHT_HOLD_DEADBAND_M:
             return
         self._hh_t = now
-        new_z = z + max(-HEIGHT_HOLD_STEP_M, min(HEIGHT_HOLD_STEP_M, dz))
+        new_z = z + max(-HEIGHT_HOLD_STEP_M, min(HEIGHT_HOLD_STEP_M, HEIGHT_HOLD_GAIN * dz))
         base = self._z_for_height(self.target_height)
         if base is not None:
             new_z = max(base - HEIGHT_HOLD_MAX_OFFSET_M, min(base + HEIGHT_HOLD_MAX_OFFSET_M, new_z))
@@ -521,6 +527,8 @@ class Drone:
             raise RuntimeError(f"the flight controller's height estimate reads {-self.z:+.2f} m on the floor (left over "
                                "from an earlier flight) - restart it: unplug and replug the battery, wait ~1 min, "
                                "then run tools/preflight.py")
+        if self.slow_takeoff and PAD_TAKEOFF and self._on_launch_pad():
+            return self._pad_takeoff(altitude_m)
         if self.slow_takeoff or (self.slow_takeoff is None and self.no_gps and not self.ekf_flags & EKF_HAS_POS_PRED):
             return self._slow_takeoff(altitude_m)
         self.arm()
@@ -530,6 +538,38 @@ class Drone:
         self.target_height = altitude_m
         self.hold(0)                                     # re-target in the rangefinder frame
         return {"target_alt_m": altitude_m, "achieved_alt_m": round(self.height_m(), 3)}
+
+    def _on_launch_pad(self):
+        """Resting on a launch pad: the rangefinder reads (>= PAD_GROUND_RANGE_M) before take-off, so with the
+        rangefinder source set the EKF has a height, and the flow a position, on the ground."""
+        if not (self._range_fresh() and (self.range_ground or 0.0) >= PAD_GROUND_RANGE_M
+                and self._rangefinder_source_set_available()):
+            return False
+        self._use_source_set(RANGEFINDER_SOURCE_SET)
+        self._update(1.0)
+        if self.ekf_flags & EKF_HAS_POS_REL:
+            return True
+        self._use_source_set(BARO_SOURCE_SET)
+        return False
+
+    def _pad_takeoff(self, altitude_m):
+        """ArduPilot's own GUIDED take-off from the launch pad (2026-11-29: the program's GUIDED_NOGPS climb-rate
+        take-off surged off the pad at 0.5-0.6 m/s to 0.4-0.57 m every time - the EKF height lags the rangefinder,
+        so ArduPilot's climb-rate loop over-drove it). The take-off spools up, releases from the ground and climbs
+        on a jerk-limited path; then the target is re-referenced to the rangefinder and the height hold takes over."""
+        self.log("  launch pad: ArduPilot take-off on rangefinder height and flow position")
+        self.arm()
+        start_xy = (self.x, self.y)
+        self._cmd(ML.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, altitude_m)
+        self._wait(lambda: self.height_m() >= CLIMB_FRACTION * altitude_m - 0.03, 30, "take-off from the pad")
+        settle_end = time.time() + 1.0
+        self._wait(lambda: time.time() >= settle_end, 3, "take-off from the pad")
+        self._goto(self.x, self.y, self.z - (altitude_m - self.height_m()), self.yaw)   # re-reference: NED, up = -
+        self.target_height = altitude_m
+        self._wait(lambda: abs(self.height_m() - altitude_m) <= (1 - CLIMB_FRACTION) * altitude_m + 0.03, 10,
+                   "take-off from the pad")
+        return {"target_alt_m": altitude_m, "achieved_alt_m": round(self.height_m(), 3), "pad_takeoff": True,
+                "takeoff_drift_m": round(math.dist(start_xy, (self.x, self.y)), 3)}
 
     def _param(self, name, default):
         for _ in range(3):

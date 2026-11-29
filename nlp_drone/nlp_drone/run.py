@@ -17,7 +17,9 @@ from .parser import parse
 from .validator import validate, State, MAX_ALTITUDE_M
 
 FLIGHTS = Path(__file__).resolve().parent.parent / "flights"     # telemetry logs of real flights
-REAL_MAX_HEIGHT_M = 0.5        # untethered indoor tests: never above this (rangefinder height)
+REAL_MAX_HEIGHT_M = 0.6        # tethered (single line) indoor tests: lands from 0.55 m, motors stop above 0.75 m
+                               # (was 0.5: the lift-off overshoot to 0.4-0.47 m kept tripping the 0.45 m landing,
+                               # 2026-11-29; it settles back to the target within ~3 s)
 
 
 class EmergencyStop(BaseException):

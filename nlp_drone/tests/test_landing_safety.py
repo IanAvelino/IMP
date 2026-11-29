@@ -252,7 +252,8 @@ def test_height_hold_steers_by_the_rangefinder():
     """2026-11-29: GUIDED sat 0.13 m above a correctly placed target (EKF vz bias): the hold must lower the target."""
     d = hh_drone(0.43)
     d._height_hold()
-    assert d.sent == [pytest.approx(-0.03 + vehicle.HEIGHT_HOLD_STEP_M)]      # NED: + = lower
+    step = min(vehicle.HEIGHT_HOLD_STEP_M, vehicle.HEIGHT_HOLD_GAIN * (0.43 - 0.3))
+    assert d.sent == [pytest.approx(-0.03 + step)]                            # NED: + = lower
     d = hh_drone(0.20)                                    # too low: target up
     d._height_hold()
     assert d.sent[0] < -0.03
@@ -309,3 +310,10 @@ def test_move_after_a_turn_uses_the_commanded_heading():
     d.move("forward", 0.2)
     x, y, yaw = sent[0]
     assert x == pytest.approx(0.0, abs=1e-9) and y == pytest.approx(0.2) and yaw == pytest.approx(math.radians(90))
+
+
+def test_height_hold_backs_off_when_already_heading_to_the_target():
+    d = hh_drone(0.38)                                    # too high...
+    d._hh_prev = (time.time() - 0.3, 0.41)                # ...but already sinking 0.1 m/s towards 0.3 m
+    d._height_hold()
+    assert not d.sent or d.sent[0] < -0.03 + vehicle.HEIGHT_HOLD_GAIN * (0.38 - 0.3)   # less (or no) push down
