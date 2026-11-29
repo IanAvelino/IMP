@@ -83,7 +83,9 @@ def main():
                 proc, conn, log = sim.start(args.speedup)
                 print(f"SITL started (log: {log})")
             max_height = args.max_height if args.max_height is not None else (None if args.sitl else REAL_MAX_HEIGHT_M)
-            drone = Drone(conn or sim.CONNECTION, max_height_m=max_height)
+            # real drone: always the slow take-off. 2026-11-28 the MTF-01 gave a flow position on the floor (2 cm),
+            # so the automatic choice took ArduPilot's fast barometer take-off and overshot to 0.54 m
+            drone = Drone(conn or sim.CONNECTION, max_height_m=max_height, slow_takeoff=True if not args.sitl else None)
             print(f"connected: mode {drone.mode}, armed {drone.armed}")
             if not args.sitl:
                 # the FC has no SD card, so record the flight here: everything received, as a .tlog

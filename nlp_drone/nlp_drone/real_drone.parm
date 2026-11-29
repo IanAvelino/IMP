@@ -24,7 +24,7 @@ EK3_SRC1_VELXY 5
 EK3_SRC1_POSZ 1
 EK3_SRC1_VELZ 0
 EK3_SRC1_YAW 0
-# --- real: EKF source set 2 = the same but height from the MTF-01 rangefinder. The program (vehicle.py) uses set 1
+# --- real: EKF source set 2 = flow velocity and height from the MTF-01 rangefinder. The program (vehicle.py) uses set 1
 # (barometer) on the floor, where the MTF-01 is below its 2 cm minimum, and switches to set 2 once airborne: near
 # the floor the barometer's vertical speed is thrown +/-0.2 m/s by prop wash (2026-11-25 tethered flights) ---
 EK3_SRC2_POSXY 0
@@ -35,6 +35,16 @@ EK3_SRC2_YAW 0
 # --- real: height from the MTF-01 rangefinder below 70 % of its range (5.6 m): the barometer drifted by
 # metres indoors and under-read a climb to 1.5 m, so the fence never triggered ---
 EK3_RNG_USE_HGT 70
+# --- real: 2026-11-28 tethered hover on rangefinder height (set 2): with the default rangefinder noise (0.5 m) the EKF
+# height lagged far behind - the rangefinder climbed 0.14 -> 0.52 m while the EKF height rose 0.16 m and then read
+# sinking, so GUIDED kept climbing to the ceiling. The MTF-01 is good to ~1 cm indoors: 0.1 is the lowest allowed ---
+EK3_RNG_M_NSE 0.1
+# 2026-11-25 evening: on the floor (motors off) the EKF vertical speed swung +/-0.3-0.4 m/s with a steady barometer.
+# Tried and reverted, none fixed it: EK3_RNG_USE_HGT -1, RNGFND1_MIN 0.05, INS_ACCOFFS_Z -0.0225, EK3_SRC1_VELXY 0.
+# SOLVED 2026-11-28: an oscillating room fan. Its sweep (~22 s) cycled the IMU temperature by ~1 C and the
+# accelerometer magnitude between 979 and 999 mg (a false 2 % vertical acceleration), so the EKF height swung
+# +/-0.7 m. Fan off: |accel| 1000 mg, EKF vz +0.008 m/s, height steady - calibration and parameters were fine.
+# Fly with no fan or aircon blowing on the drone.
 # --- real: 2026-11-25 tethered hover: with the barometer as the height source (POSZ 1) the EKF height crept
 # upward in prop wash while the rangefinder sat at the 0.39 m tether limit, so GUIDED never came back down to
 # 0.3 m. EK3_SRC1_POSZ 2 (rangefinder) was tried next, but on the floor the MTF-01 is below its 2 cm minimum,
@@ -73,3 +83,9 @@ RNGFND1_PIN 0
 # MOT_SPIN_MIN 0.10 (was 0.15) / MOT_SPIN_ARM 0.08 (was 0.10)
 # ATC_RAT_RLL_P 0.09 / ATC_RAT_RLL_I 0.09 / ATC_RAT_RLL_D 0.0027 (were 0.135 / 0.135 / 0.0036)
 # ATC_RAT_PIT_P 0.09 / ATC_RAT_PIT_I 0.09 / ATC_RAT_PIT_D 0.0027 (were 0.135 / 0.135 / 0.0036)
+# 2026-11-25: ATC_ANGLE_MAX 15 (deg, was 30; 4.7 name of ANGLE_MAX): the drone leaned to 28 deg holding position
+# against a tether line; indoors at 0.3 m it never needs more than ~10 deg, and the flip cut-off is 35 deg.
+# Tuning round 2 (2026-11-28): the 40 Hz tethered log showed the front and rear motor pairs swapping between
+# MOT_SPIN_MIN (1100) and ~1750 on every 25 ms sample from lift-off (pitch-rate oscillation of 20 Hz or faster;
+# pitch rate sd 75 deg/s vs roll 18; this was the "vibration" of 9-12 m/s^2). Pitch only:
+# ATC_RAT_PIT_P 0.07 / ATC_RAT_PIT_I 0.07 / ATC_RAT_PIT_D 0.0015 (were 0.09 / 0.09 / 0.0027)

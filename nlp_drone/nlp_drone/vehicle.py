@@ -50,7 +50,11 @@ MIN_VALID_RANGE_M = 0.05    # below this the rangefinder is too close to the flo
 # minimum; set 2 = rangefinder height, switched to once airborne. Near the floor the barometer's vertical speed is
 # thrown +/-0.2 m/s by the drone's own prop wash (2026-11-25: pinned at the tether one flight, sank to the floor the
 # next) and ArduPilot's climb-rate loop trusts it, so in the air the height must come from the rangefinder.
+# Set 1 also has NO optical flow: on the floor the MTF-01 sits at 0-2 cm, and when it read 2 cm the EKF fused the
+# flow from there and its height estimate swung +/-0.45 m on a still drone (evening 2026-11-25). Set 2 (flow velocity
+# + rangefinder height) is selected as soon as the rangefinder shows the drone FLOW_SOURCE_MIN_HEIGHT_M up.
 BARO_SOURCE_SET, RANGEFINDER_SOURCE_SET = 1, 2
+FLOW_SOURCE_MIN_HEIGHT_M = 0.06   # just above RNGFND1_MIN (0.05 m), so the EKF accepts the rangefinder at once
 # Drift damping in the slow take-off: until the hand-over nothing holds position (GUIDED_NOGPS holds attitude only),
 # and on 2026-11-25 the drone drifted ~0.6 m forward in those 2-3 s; position hold then held that spot against the
 # tether's back line, leaning ever further forward. So tilt gently against the EKF's (optical-flow) velocity.
@@ -59,6 +63,11 @@ DRIFT_DAMP_MAX_DEG = 5.0
 DRIFT_DAMP_MIN_HEIGHT_M = 0.03   # below this the flow velocity is not trusted
 DRIFT_DAMP_FILTER = 0.4          # per 10 Hz sample
 SOURCE_SWITCH_SETTLE_S = 0.6
+# EKF position resets: switching the height source makes the EKF jump its position in one step (2026-11-28: z jumped
+# 1.0 m at the slow take-off's hand-over, as 0.75 m of prop-wash barometer error was dropped). The GUIDED target is in
+# the EKF frame, so it was left ~1 m too high and the drone climbed to the ceiling. A step between two position samples
+# that the EKF's own velocity can't explain is a reset: the target and the floor estimate are moved by the same step.
+EKF_RESET_JUMP_M = 0.15
 GROUND_HEIGHT_M = 0.05
 GROUND_DISARM_S = 3.0
 # ...or, in LAND, resting still and low with the motors at idle: on 2026-11-25 (evening) the drone came to rest
@@ -112,10 +121,12 @@ class Drone:
         self.range_ground = None
         self.vx = self.vy = 0.0
         self.motor_max, self.motor_t = None, 0.0
+        self.source_set = BARO_SOURCE_SET
         self._drift_v = (0.0, 0.0)
         self.target_height = None                        # requested height above the floor (rangefinder), if any
         self.floor_z = None                              # the floor's z in the EKF frame (EKF z + rangefinder height)
         self._tgt = None                                 # last GUIDED position target (x, y, z, yaw)
+        self._last_pos = None                            # (boot time s, x, y, z) of the last position sample
         self._hh_t, self._rotating = 0.0, False
         for msg_id in (ML.MAVLINK_MSG_ID_LOCAL_POSITION_NED, ML.MAVLINK_MSG_ID_GLOBAL_POSITION_INT,
                        ML.MAVLINK_MSG_ID_ATTITUDE, ML.MAVLINK_MSG_ID_EKF_STATUS_REPORT,
@@ -150,6 +161,7 @@ class Drone:
                 return
             t = msg.get_type()
             if t == "LOCAL_POSITION_NED":
+                self._check_ekf_reset(msg)
                 self.x, self.y, self.z = msg.x, msg.y, msg.z
                 self.vx, self.vy = msg.vx, msg.vy
                 self.climb_ms = -msg.vz                       # NED: negative vz is climbing
@@ -282,14 +294,39 @@ class Drone:
             return "disarmed"                            # never armed in this run (e.g. the command was cancelled)
         self._update(0.5)
         if not self.armed:
+            self._use_source_set(BARO_SOURCE_SET)        # e.g. a landing that timed out but then disarmed
             return "disarmed"
         if self.on_ground() or self._resting_in_land():
             self._stop_motors_on_ground("program ending with the drone armed on the floor")
+            self._use_source_set(BARO_SOURCE_SET)        # leave it ready for the next take-off
             return "motors stopped on the floor"
         self.target_height = None
         self.m.set_mode(self.m.mode_mapping()["LAND"])
         self._wait_disarmed(LAND_TIMEOUT_S, "landing before exit")
+        self._use_source_set(BARO_SOURCE_SET)
         return "landed and disarmed"
+
+    def _check_ekf_reset(self, msg):
+        """Follow an EKF position reset (see EKF_RESET_JUMP_M) with the GUIDED target and the floor estimate."""
+        now, last = msg.time_boot_ms / 1000.0, getattr(self, "_last_pos", None)
+        self._last_pos = (now, msg.x, msg.y, msg.z)
+        if last is None or not 0 < now - last[0] < 1.0:
+            return
+        dt = now - last[0]
+        step = [new - old - v * dt for new, old, v in zip((msg.x, msg.y, msg.z), last[1:], (msg.vx, msg.vy, msg.vz))]
+        step = [d if abs(d) > EKF_RESET_JUMP_M else 0.0 for d in step]
+        if not any(step):
+            return
+        dx, dy, dz = step
+        if self.floor_z is not None:
+            self.floor_z += dz
+        if self._tgt is not None:
+            x, y, z, yaw = self._tgt
+            if self.armed and self.mode == "GUIDED":
+                self._goto(x + dx, y + dy, z + dz, yaw)
+            else:
+                self._tgt = (x + dx, y + dy, z + dz, yaw)
+        self.log(f"  EKF position reset ({dx:+.2f}, {dy:+.2f}, {dz:+.2f} m): target moved with it")
 
     def _z_for_height(self, height):
         """EKF z that puts the drone `height` above the floor, or None if the floor isn't known yet."""
@@ -362,8 +399,9 @@ class Drone:
             self._update(2.0)
 
     def _rangefinder_source_set_available(self):
+        """True when EKF source set 2 is configured for flight (flow velocity and/or rangefinder height)."""
         if not hasattr(self, "_rng_src2"):
-            self._rng_src2 = self._param("EK3_SRC2_POSZ", 0) == 2
+            self._rng_src2 = self._param("EK3_SRC2_VELXY", 0) == 5 or self._param("EK3_SRC2_POSZ", 0) == 2
         return self._rng_src2
 
     def _use_source_set(self, n):
@@ -371,7 +409,8 @@ class Drone:
         if not self._rangefinder_source_set_available():
             return
         self._cmd(ML.MAV_CMD_SET_EKF_SOURCE_SET, n)
-        self.log(f"  height source: {'rangefinder' if n == RANGEFINDER_SOURCE_SET else 'barometer'}")
+        self.source_set = n
+        self.log(f"  sensors: {'optical flow + rangefinder height' if n == RANGEFINDER_SOURCE_SET else 'barometer height, no flow'}")
         self._update(SOURCE_SWITCH_SETTLE_S)
         self.floor_z = None                              # the EKF height may have been reset: re-learn the floor
 
@@ -445,7 +484,8 @@ class Drone:
 
     def _damped_attitude(self, yaw):
         """Level attitude at `yaw`, tilted up to DRIFT_DAMP_MAX_DEG against the EKF's horizontal velocity."""
-        if not (self.height_m() >= DRIFT_DAMP_MIN_HEIGHT_M and self.ekf_flags & ML.EKF_VELOCITY_HORIZ):
+        flow_in_use = (not self._rangefinder_source_set_available()) or self.source_set == RANGEFINDER_SOURCE_SET
+        if not (flow_in_use and self.height_m() >= DRIFT_DAMP_MIN_HEIGHT_M and self.ekf_flags & ML.EKF_VELOCITY_HORIZ):
             self._drift_v = (0.0, 0.0)
             return self._quaternion(0.0, 0.0, yaw)
         fwd = self.vx * math.cos(self.yaw) + self.vy * math.sin(self.yaw)        # body frame, m/s
@@ -481,6 +521,12 @@ class Drone:
                                                 self._damped_attitude(yaw), 0, 0, 0, thrust)
             self._update(0.1)
             self._check_upright()
+            if (self.source_set != RANGEFINDER_SOURCE_SET and self._rangefinder_source_set_available()
+                    and self._range_fresh() and height() >= FLOW_SOURCE_MIN_HEIGHT_M):
+                self._cmd(ML.MAV_CMD_SET_EKF_SOURCE_SET, RANGEFINDER_SOURCE_SET)    # flow + rangefinder height from here
+                self.source_set = RANGEFINDER_SOURCE_SET
+                self.floor_z = None
+                self.log(f"  {height():.2f} m: sensors: optical flow + rangefinder height")
             if not self.armed:
                 raise RuntimeError(f"disarmed during the slow take-off (last vehicle message: {self.last_text!r})")
             if height() >= HANDOVER_MIN_ALT_M and self.ekf_flags & EKF_HAS_POS_REL:
@@ -492,10 +538,11 @@ class Drone:
         handover_alt = height()
         drift = math.dist(start_xy, (self.x, self.y))
         self.log(f"  flow position at {handover_alt:.2f} m - switching to GUIDED")
-        # rangefinder height from here on, while still holding height in GUIDED_NOGPS (thrust 0.5 = no climb)
-        if self._rangefinder_source_set_available():
+        # rangefinder height from here on (normally already selected early in the climb), holding height meanwhile
+        if self._rangefinder_source_set_available() and self.source_set != RANGEFINDER_SOURCE_SET:
             self._cmd(ML.MAV_CMD_SET_EKF_SOURCE_SET, RANGEFINDER_SOURCE_SET)
-            self.log("  height source: rangefinder")
+            self.source_set = RANGEFINDER_SOURCE_SET
+            self.log("  sensors: optical flow + rangefinder height")
             for _ in range(int(SOURCE_SWITCH_SETTLE_S / 0.1)):
                 self.m.mav.set_attitude_target_send(0, self.m.target_system, self.m.target_component,
                                                     ignore_rates, self._damped_attitude(yaw), 0, 0, 0, 0.5)

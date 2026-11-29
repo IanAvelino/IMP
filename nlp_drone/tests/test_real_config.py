@@ -116,7 +116,9 @@ def test_height_hold_on_rangefinder_despite_ekf_height_drift(sitl):
     drone.land()
     print(f"\nEKF height drifted {ekf_drift:.2f} m; rangefinder height {min(heights):.2f}-{max(heights):.2f} m")
     assert ekf_drift > 0.3, "the EKF height did not drift - the test is not exercising the height hold"
-    assert 0.4 <= min(heights) and max(heights) <= 0.6, f"held {min(heights):.2f}-{max(heights):.2f} m, not 0.5 m"
+    settled = heights[20:]                                   # after ~2 s: the climb hands over to the hold first
+    assert 0.4 <= min(settled) and max(settled) <= 0.6, f"held {min(settled):.2f}-{max(settled):.2f} m, not 0.5 m"
+    assert min(heights) >= 0.3, f"dipped to {min(heights):.2f} m as the hold began"
 
 
 def test_rangefinder_height_source_in_flight(sitl):
@@ -145,7 +147,42 @@ def test_rangefinder_height_source_in_flight(sitl):
     print(f"\nEKF height moved {ekf_drift:.2f} m, mean EKF vz {mean_vz:+.3f} m/s; "
           f"rangefinder height {min(heights):.2f}-{max(heights):.2f} m")
     assert ekf_drift < 0.15 and abs(mean_vz) < 0.05, "the EKF is still following the drifting barometer"
-    assert 0.4 <= min(heights) and max(heights) <= 0.6, f"held {min(heights):.2f}-{max(heights):.2f} m, not 0.5 m"
+    settled = heights[20:]                                   # after ~2 s: the climb hands over to the hold first
+    assert 0.4 <= min(settled) and max(settled) <= 0.6, f"held {min(settled):.2f}-{max(settled):.2f} m, not 0.5 m"
+    assert min(heights) >= 0.3, f"dipped to {min(heights):.2f} m as the hold began"
+
+
+def test_height_target_follows_an_ekf_height_reset(sitl):
+    """2026-11-28 on the real drone: switching to rangefinder height made the EKF z jump 1.0 m in one step, the GUIDED
+    target stayed in the old frame and the drone climbed to the ceiling. Build up a barometer error on source set 1,
+    then switch to set 2 (the EKF drops the error in one step): the drone must stay at the requested height."""
+    from nlp_drone.vehicle import Drone, BARO_SOURCE_SET, RANGEFINDER_SOURCE_SET
+    logs = []
+    drone = Drone(sitl, log=logs.append)
+    drone._set_param("EK3_RNG_USE_HGT", -1)                   # only the source-set switch may bring in the rangefinder
+    drone.takeoff(0.5)
+    drone._use_source_set(BARO_SOURCE_SET)
+    drone._set_param("SIM_BARO_DRIFT", 0.05)
+    drone.hold(12)                                           # the EKF height follows the drifting barometer...
+    drone._set_param("SIM_BARO_DRIFT", 0)
+    z_before = drone.z
+    drone._use_source_set(RANGEFINDER_SOURCE_SET)            # ...and jumps back when the rangefinder takes over
+    heights = []
+    original_update = drone._update
+    def tracking_update(duration=0.1):
+        original_update(duration)
+        if drone._range_fresh():
+            heights.append(drone.height_m())
+    drone._update = tracking_update
+    drone.hold(10)
+    drone._update = original_update
+    jump = drone.z - z_before
+    drone.land()
+    resets = [line for line in logs if "EKF position reset" in line]
+    print(f"\nEKF z moved {jump:+.2f} m at the switch; {resets}; height {min(heights):.2f}-{max(heights):.2f} m")
+    assert resets, "no EKF height reset (> EKF_RESET_JUMP_M) was detected at the switch"
+    # without the fix the drone moves by the whole jump (0.5 m +/- ~0.3 m)
+    assert 0.35 <= min(heights) and max(heights) <= 0.65, f"held {min(heights):.2f}-{max(heights):.2f} m, not 0.5 m"
 
 
 def test_altitude_fence_blocks_climb_above_ceiling(sitl):

@@ -24,14 +24,14 @@ YAW_DRIFT_LIMIT_DPM = 5.0   # deg per minute of yaw drift while still (no compas
 SAMPLE_S = 10
 VZ_LIMIT_MS = 0.05          # EKF vertical speed while still: more = the EKF has no usable height on the ground
 
-# value expected on the FC (tuning round 1 + safety settings), with a tolerance
+# value expected on the FC (tuning rounds 1-2 + safety settings), with a tolerance
 EXPECTED = {
-    "INS_GYRO_FILTER": 80, "MOT_SPIN_MIN": 0.10, "MOT_SPIN_ARM": 0.08, "MOT_PWM_TYPE": 5,
+    "INS_GYRO_FILTER": 80, "ATC_ANGLE_MAX": 15, "MOT_SPIN_MIN": 0.10, "MOT_SPIN_ARM": 0.08, "MOT_PWM_TYPE": 5,
     "ATC_RAT_RLL_P": 0.09, "ATC_RAT_RLL_I": 0.09, "ATC_RAT_RLL_D": 0.0027,
-    "ATC_RAT_PIT_P": 0.09, "ATC_RAT_PIT_I": 0.09, "ATC_RAT_PIT_D": 0.0027,
+    "ATC_RAT_PIT_P": 0.07, "ATC_RAT_PIT_I": 0.07, "ATC_RAT_PIT_D": 0.0015,
     "MOT_THST_HOVER": None,            # just report it
     "FS_EKF_THRESH": 0.8, "FS_GCS_ENABLE": 5, "FENCE_ENABLE": 1, "FENCE_ALT_MAX": 1.5,
-    "EK3_SRC1_POSZ": 1, "EK3_SRC2_POSXY": 0, "EK3_SRC2_VELXY": 5, "EK3_SRC2_POSZ": 2, "EK3_SRC2_VELZ": 0, "EK3_SRC2_YAW": 0, "EK3_RNG_USE_HGT": 70, "WP_SPD_UP": 0.5, "WP_SPD_DN": 0.5, "FLOW_ORIENT_YAW": -9000,
+    "EK3_SRC1_POSZ": 1, "EK3_SRC1_VELXY": 5, "RNGFND1_MIN": 0.01, "EK3_SRC2_POSXY": 0, "EK3_SRC2_VELXY": 5, "EK3_SRC2_POSZ": 2, "EK3_SRC2_VELZ": 0, "EK3_SRC2_YAW": 0, "EK3_RNG_USE_HGT": 70, "EK3_RNG_M_NSE": 0.1, "WP_SPD_UP": 0.5, "WP_SPD_DN": 0.5, "FLOW_ORIENT_YAW": -9000,
 }
 
 

@@ -88,6 +88,7 @@ def damped(vx, vy, yaw_deg=0.0, height=0.2, samples=20):
     d = Drone.__new__(Drone)
     d.vx, d.vy, d.yaw = vx, vy, math.radians(yaw_deg)
     d.ekf_flags, d._drift_v = ML.EKF_VELOCITY_HORIZ, (0.0, 0.0)
+    d._rng_src2 = False                           # standard SITL-like config: flow always in use
     d.height_m = lambda: height
     q = None
     for _ in range(samples):                       # let the velocity filter settle
@@ -104,9 +105,55 @@ def test_drift_damping_tilts_against_the_drift():
     assert pitch > 1.0 and abs(roll) < 0.1
 
 
+def test_drift_damping_waits_for_the_flow_source_set():
+    """With source sets configured, the flow is only in use after the switch to set 2: no damping before."""
+    from nlp_drone.vehicle import ML, BARO_SOURCE_SET, RANGEFINDER_SOURCE_SET
+    d = Drone.__new__(Drone)
+    d.vx, d.vy, d.yaw, d.ekf_flags, d._drift_v = 0.3, 0.0, 0.0, ML.EKF_VELOCITY_HORIZ, (0.0, 0.0)
+    d.height_m = lambda: 0.2
+    d._rng_src2, d.source_set = True, BARO_SOURCE_SET
+    assert _angles(d._damped_attitude(0.0)) == pytest.approx((0.0, 0.0), abs=1e-6)
+    d.source_set = RANGEFINDER_SOURCE_SET
+    for _ in range(20):
+        q = d._damped_attitude(0.0)
+    assert _angles(q)[1] > 1.0
+
+
 def test_drift_damping_is_limited_and_off_near_the_floor():
     from nlp_drone.vehicle import DRIFT_DAMP_MAX_DEG
     roll, pitch = damped(-3.0, 3.0)                # fast drift: capped
     assert abs(pitch) <= DRIFT_DAMP_MAX_DEG + 1e-6 and abs(roll) <= DRIFT_DAMP_MAX_DEG + 1e-6
     roll, pitch = damped(0.5, 0.5, height=0.01)    # sensor too close to the floor: level
     assert abs(roll) < 1e-6 and abs(pitch) < 1e-6
+
+
+# ---------- EKF position resets (2026-11-28: z jumped 1.0 m at the hand-over, the target stayed in the old frame) ----------
+from types import SimpleNamespace
+
+
+def _pos(t, z, vz=0.0, x=0.0, y=0.0):
+    return SimpleNamespace(time_boot_ms=int(t * 1000), x=x, y=y, z=z, vx=0.0, vy=0.0, vz=vz)
+
+
+def reset_drone():
+    d = Drone.__new__(Drone)
+    d.log, d.armed, d.mode = (lambda *a: None), True, "GUIDED"
+    d.floor_z, d._tgt, d._last_pos, d.sent = 0.0, (0.0, 0.0, -0.3, 0.0), None, []
+    d._goto = lambda x, y, z, yaw: (d.sent.append((x, y, z)), setattr(d, "_tgt", (x, y, z, yaw)))
+    return d
+
+
+def test_ekf_height_reset_moves_the_target_with_it():
+    d = reset_drone()
+    d._check_ekf_reset(_pos(10.0, -0.74))
+    d._check_ekf_reset(_pos(10.1, +0.28))            # the real 2026-11-28 step: +1.02 m in one sample
+    assert d._tgt[2] == pytest.approx(-0.3 + 1.02) and d.sent        # target re-sent, still 0.3 m above the floor
+    assert d.floor_z == pytest.approx(1.02)
+
+
+def test_real_movement_is_not_a_reset():
+    d = reset_drone()
+    d._check_ekf_reset(_pos(10.0, -0.30, vz=-0.5))
+    d._check_ekf_reset(_pos(10.1, -0.35, vz=-0.5))   # climbing 0.5 m/s: the step matches the velocity
+    d._check_ekf_reset(_pos(12.0, -1.30, vz=-0.5))   # 1.9 s link gap: not judged
+    assert d._tgt[2] == -0.3 and not d.sent and d.floor_z == 0.0
