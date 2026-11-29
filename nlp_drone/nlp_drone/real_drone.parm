@@ -39,6 +39,12 @@ EK3_RNG_USE_HGT 70
 # height lagged far behind - the rangefinder climbed 0.14 -> 0.52 m while the EKF height rose 0.16 m and then read
 # sinking, so GUIDED kept climbing to the ceiling. The MTF-01 is good to ~1 cm indoors: 0.1 is the lowest allowed ---
 EK3_RNG_M_NSE 0.1
+# --- real: GUID_OPTIONS 0 = GUIDED_NOGPS thrust is a climb-rate request. 2026-11-29 tried 8 (thrust = throttle level,
+# the program's own throttle ramp + rangefinder climb-rate PI, vehicle.py GUID_THRUST_AS_THRUST): the ramp was 20 % over
+# hover by the time the 3 cm lift-off check fired on the 10 Hz rangefinder, it climbed at 1.2 m/s to the ceiling and LAND
+# came down at ~2 m/s. Back to 0; the throttle code only runs with bit 3 set. Needs a slower ramp and a faster
+# rangefinder stream before another try. With 8, every 0.5 "hold" thrust would mean 2 x hover throttle. ---
+GUID_OPTIONS 0
 # 2026-11-25 evening: on the floor (motors off) the EKF vertical speed swung +/-0.3-0.4 m/s with a steady barometer.
 # Tried and reverted, none fixed it: EK3_RNG_USE_HGT -1, RNGFND1_MIN 0.05, INS_ACCOFFS_Z -0.0225, EK3_SRC1_VELXY 0.
 # SOLVED 2026-11-28: an oscillating room fan. Its sweep (~22 s) cycled the IMU temperature by ~1 C and the

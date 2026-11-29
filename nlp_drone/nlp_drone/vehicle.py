@@ -12,6 +12,8 @@ from .validator import State
 ML = mavutil.mavlink
 POS_TOL_M = 0.10
 YAW_TOL_DEG = 3.0
+ROTATE_STEP_DEG = 15.0           # turns step the GUIDED target heading this much ...
+ROTATE_STEP_S = 0.3              # ... this often (~50 deg/s)
 CLIMB_FRACTION = 0.95
 # After the slow take-off's hand-over, climb the rest of the way in steps, each re-referenced to the rangefinder
 # (2026-11-29: one 0.14 -> 0.3 m GUIDED target overshot to 0.51 m - the EKF height lagged the climb - and hit the ceiling)
@@ -24,6 +26,20 @@ HEARTBEAT_S = 1.0       # ArduPilot's GCS failsafe (FS_GCS_ENABLE) fires when th
 # level and slowly with no position hold, and hand over to GUIDED once the flow gives a position.
 CLIMB_RATE_GAIN = 1.0       # climb-rate correction per m/s of rangefinder climb-rate error, after lift-off
 BRAKE_MAX_MS = 0.3          # largest descent rate asked for when braking the climb at the hand-over
+# Throttle-controlled slow take-off (GUID_OPTIONS bit 3: SET_ATTITUDE_TARGET thrust is a throttle level, not a climb-rate
+# request). 2026-11-29: as a climb-rate request the lift-off surged to 0.39-0.48 m every time - ArduPilot sets the throttle
+# from its own vertical speed, which under-reads a fast lift-off by half. So the program sets the throttle itself:
+# ramp up on the pad until the rangefinder shows lift-off, then hold the climb rate measured by the rangefinder.
+GUID_THRUST_AS_THRUST = 8
+THR_START_FRAC = 0.5             # start the ramp at this fraction of MOT_THST_HOVER
+THR_RAMP_PER_S = 0.12            # throttle ramp on the pad, per second
+THR_MAX_FRAC = 1.5               # never more than this x MOT_THST_HOVER
+THR_LIFT_BACKOFF = 0.05          # once off the pad, start from the lift-off throttle less this fraction
+THR_MIN_FRAC = 0.5               # never less than this x the lift-off throttle while climbing
+THR_KP = 0.15                    # throttle per m/s of climb-rate error (rangefinder)
+THR_KI = 0.05                    # throttle per m of accumulated climb-rate error
+THR_I_MAX = 0.05
+THR_STUCK_S = 2.0                # at full ramp this long without lifting -> abort
 SLOW_CLIMB_MS = 0.15        # climb rate before the hand-over (0.25 actually climbed 0.36 m/s and carried on to 0.44 m
                             # during the hand-over wait, 2026-11-29)
 HANDOVER_MIN_ALT_M = 0.06   # don't trust a flow position below this (was 0.12; on the launch pad the sensor is
@@ -525,9 +541,9 @@ class Drone:
 
     def _abort_slow_takeoff(self, why, level=None):
         if level is not None:                          # stop the climb at once, before the mode change lands
-            for _ in range(5):
+            for _ in range(5):                         # 0.3: a descent request, or (throttle mode) below the hover
                 self.m.mav.set_attitude_target_send(0, self.m.target_system, self.m.target_component, 7,
-                                                    level, 0, 0, 0, 0.3)
+                                                    level, 0, 0, 0, getattr(self, "_abort_thrust", 0.3))
                 self._update(0.1)
         self.m.set_mode(self.m.mode_mapping()["LAND"])
         self._wait_disarmed(30, "landing after an aborted slow take-off")
@@ -598,9 +614,16 @@ class Drone:
                 raise TimeoutError(f"could not arm in GUIDED_NOGPS (last vehicle message: {self.last_text!r})")
             self._cmd(ML.MAV_CMD_COMPONENT_ARM_DISARM, 1)
             self._update(2.0)
-        # in GUIDED_NOGPS the thrust field is a climb-rate request: 0.5 = hold, 1.0 = +WP_SPD_UP m/s
+        # in GUIDED_NOGPS the thrust field is a climb-rate request (0.5 = hold, 1.0 = +WP_SPD_UP m/s), or with
+        # GUID_OPTIONS bit 3 a throttle level that the program controls itself (see GUID_THRUST_AS_THRUST)
         wp_up = self._param("WP_SPD_UP", 2.5)
         thrust = 0.5 + SLOW_CLIMB_MS / (2 * wp_up)
+        thrust_mode = bool(int(self._param("GUID_OPTIONS", 0) or 0) & GUID_THRUST_AS_THRUST)
+        hover = self._param("MOT_THST_HOVER", 0.3) or 0.3
+        thr = {"T": THR_START_FRAC * hover, "lift": None, "i": 0.0, "t": time.time(), "maxed": None}
+        self._abort_thrust = 0.5 * hover if thrust_mode else 0.3
+        if thrust_mode:
+            self.log(f"  throttle-controlled take-off (hover throttle {hover:.2f})")
         yaw = self.yaw
         level = [math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)]        # roll 0, pitch 0, current heading
         ignore_rates = (ML.ATTITUDE_TARGET_TYPEMASK_BODY_ROLL_RATE_IGNORE | ML.ATTITUDE_TARGET_TYPEMASK_BODY_PITCH_RATE_IGNORE |
@@ -618,7 +641,23 @@ class Drone:
                 rate_ref["rate"] = (h - rate_ref["h"]) / (now - rate_ref["t"])
                 rate_ref["t"], rate_ref["h"] = now, h
             return rate_ref["rate"]
+        def throttle(target_rate):
+            """Throttle mode: ramp up on the pad, then PI on the rangefinder climb rate."""
+            now = time.time()
+            dt, thr["t"] = min(0.3, now - thr["t"]), now
+            if thr["lift"] is None:
+                if target_rate > 0:
+                    thr["T"] = min(THR_MAX_FRAC * hover, thr["T"] + THR_RAMP_PER_S * dt)
+                return thr["T"]
+            err = target_rate - rng_rate()
+            thr["i"] = max(-THR_I_MAX, min(THR_I_MAX, thr["i"] + THR_KI * err * dt))
+            t_cmd = thr["lift"] * (1 - THR_LIFT_BACKOFF) + THR_KP * err + thr["i"]
+            return max(THR_MIN_FRAC * thr["lift"], min(THR_MAX_FRAC * hover, t_cmd))
+        def hold_thrust():
+            return throttle(0.0) if thrust_mode else 0.5
         def climb_thrust():
+            if thrust_mode:
+                return throttle(SLOW_CLIMB_MS)
             # 2026-11-29: the climb-rate loop wound up on the pad and the drone shot off it at ~0.5 m/s; from lift-off,
             # correct the request by the rangefinder's climb rate (faster than SLOW_CLIMB_MS -> ask for less, or descend)
             if not lifted:
@@ -640,8 +679,16 @@ class Drone:
             if not lifted and self._range_fresh() and height() >= LIFTOFF_HEIGHT_M:
                 lifted = True
                 rate_ref.update(t=time.time(), h=height(), rate=0.0)
+                thr["lift"] = thr["T"]
                 self.log(f"  lift-off after {time.time() - armed_t:.1f} s; EKF height moved {armed_z - self.z:+.2f} m "
-                         "on the floor")
+                         "on the floor" + (f"; throttle {thr['T']:.2f}" if thrust_mode else ""))
+                if thrust_mode:
+                    self._abort_thrust = THR_MIN_FRAC * thr["lift"]
+            if thrust_mode and not lifted and thr["T"] >= THR_MAX_FRAC * hover:
+                thr["maxed"] = thr["maxed"] or time.time()
+                if time.time() - thr["maxed"] > THR_STUCK_S:
+                    self._abort_slow_takeoff(f"no lift-off at {thr['T']:.2f} throttle ({THR_MAX_FRAC:g} x hover) - "
+                                             "props, battery or a snagged line?", level)
             if height() >= HANDOVER_MIN_ALT_M and self.ekf_flags & EKF_HAS_POS_REL:
                 break
             if height() >= HANDOVER_MAX_ALT_M:
@@ -658,13 +705,15 @@ class Drone:
             self.log("  sensors: optical flow + rangefinder height")
             for _ in range(int(SOURCE_SWITCH_SETTLE_S / 0.1)):
                 self.m.mav.set_attitude_target_send(0, self.m.target_system, self.m.target_component,
-                                                    ignore_rates, self._damped_attitude(yaw), 0, 0, 0, 0.5)
+                                                    ignore_rates, self._damped_attitude(yaw), 0, 0, 0, hold_thrust())
                 self._update(0.1)
                 self._check_upright()
             self.floor_z = None
         # brake: the EKF under-reads the climb (2026-11-29: asked 0.15 m/s, climbed ~0.3 m/s and carried on to 0.42 m
         # during this wait), so ask for a descent as fast as the rangefinder shows it still rising
         def brake_thrust():
+            if thrust_mode:
+                return throttle(0.0)                   # the climb-rate PI brakes by itself
             return 0.5 - min(BRAKE_MAX_MS, max(0.0, rng_rate())) / (2 * wp_up)
         self._wait_ekf_height_settled(lambda: self.m.mav.set_attitude_target_send(
             0, self.m.target_system, self.m.target_component, ignore_rates, self._damped_attitude(yaw), 0, 0, 0,
@@ -680,7 +729,7 @@ class Drone:
             self.m.set_mode(self.m.mode_mapping()["GUIDED"])
             for _ in range(5):
                 self.m.mav.set_attitude_target_send(0, self.m.target_system, self.m.target_component,
-                                                    ignore_rates, self._damped_attitude(yaw), 0, 0, 0, 0.5)   # 0.5 = hold height
+                                                    ignore_rates, self._damped_attitude(yaw), 0, 0, 0, hold_thrust())
                 self._update(0.1)
                 self._check_upright()
                 if self.mode == "GUIDED":
@@ -703,7 +752,8 @@ class Drone:
     def move(self, direction, distance_m):
         fwd, right, down = {"forward": (1, 0, 0), "back": (-1, 0, 0), "right": (0, 1, 0),
                             "left": (0, -1, 0), "up": (0, 0, -1), "down": (0, 0, 1)}[direction]
-        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        heading = self._tgt[3] if self._tgt is not None else self.yaw   # the commanded heading, not a wandering one
+        c, s = math.cos(heading), math.sin(heading)
         tx = self.x + distance_m * (fwd * c - right * s)
         ty = self.y + distance_m * (fwd * s + right * c)
         if self.target_height is not None:
@@ -714,7 +764,7 @@ class Drone:
             tz = self._z_for_height(self.target_height) if self.target_height is not None else None
             if tz is None:
                 tz = self.z + distance_m * down
-        start, yaw = (self.x, self.y, self.z), self.yaw
+        start, yaw = (self.x, self.y, self.z), heading
         self._goto(tx, ty, tz, yaw)
         # the height hold may nudge the target's z, so measure against the latest target
         self._wait(lambda: self._dist(*self._tgt[:3]) < POS_TOL_M, 15 + 8 * distance_m, f"move {direction}")
@@ -724,21 +774,26 @@ class Drone:
                 "heading_drift_deg": round(math.degrees(abs(math.atan2(math.sin(self.yaw - yaw), math.cos(self.yaw - yaw)))), 1)}
 
     def rotate(self, degrees):
+        """Turn by stepping the heading inside the GUIDED position target (2026-11-29: with CONDITION_YAW the height
+        hold had to be off - its resends carried the old heading - and the drone sank 0.33 -> 0.14 m in the turn; and
+        keeping the measured end heading let a tethered drone wander 61-79 deg and the next move went 20 deg off).
+        The commanded heading is kept afterwards, so position control keeps pulling the drone back onto it."""
         start = math.degrees(self.yaw)
-        remaining = degrees
-        self._rotating = True                          # a height-hold target resend would carry the old yaw
+        if self._tgt is None:
+            self._goto(self.x, self.y, self.z, self.yaw)
+        x, y, z, yaw0 = self._tgt
+        target = yaw0 + math.radians(degrees)
+        n = max(1, math.ceil(abs(degrees) / ROTATE_STEP_DEG))
+        for i in range(1, n + 1):                      # small steps, so 270/360 turn the asked way
+            x, y, z, _ = self._tgt                     # keep the height hold's latest z
+            self._goto(x, y, z, yaw0 + math.radians(degrees) * i / n)
+            step_end = time.time() + ROTATE_STEP_S
+            self._wait(lambda: time.time() >= step_end, 2, "rotate")
+        err = lambda: abs(math.degrees(math.atan2(math.sin(self.yaw - target), math.cos(self.yaw - target))))
         try:
-            while abs(remaining) > 0.5:                # chunks of <=180 deg so 270/360 turn the asked way
-                step = max(-180.0, min(180.0, remaining))
-                target = math.radians(math.degrees(self.yaw) + step)
-                self._cmd(ML.MAV_CMD_CONDITION_YAW, abs(step), 45, 1 if step > 0 else -1, 1)
-                err = lambda: abs(math.degrees(math.atan2(math.sin(self.yaw - target), math.cos(self.yaw - target))))
-                self._wait(lambda: err() < YAW_TOL_DEG, 10 + abs(step) / 20, "rotate")
-                remaining -= step
-        finally:
-            self._rotating = False
-        if self._tgt is not None:
-            self._tgt = (*self._tgt[:3], self.yaw)     # later height-hold nudges keep the new heading
+            self._wait(lambda: err() < YAW_TOL_DEG, 8, "rotate")
+        except TimeoutError:
+            self.log(f"  heading still {err():.0f} deg off after the turn - holding the commanded heading")
         turned = (math.degrees(self.yaw) - start + 540) % 360 - 180
         return {"target_deg": degrees, "net_heading_change_deg": round(turned, 1)}
 

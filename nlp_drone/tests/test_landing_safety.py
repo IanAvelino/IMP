@@ -281,3 +281,31 @@ def test_no_settle_wait_from_a_launch_pad():
     d = settling_drone(slide_s=30, slide_m=3.0)           # would never settle...
     d.range_ground = 0.09                                 # ...but the rangefinder was valid on the pad
     assert d._wait_ekf_height_settled(lambda: None) == 0.0
+
+
+def test_rotate_steps_the_target_heading_and_keeps_it():
+    d = Drone.__new__(Drone)
+    d.x = d.y = 0.0; d.z, d.yaw, d.log = -0.3, 0.0, (lambda *a: None)
+    d._tgt, sent = (0.1, 0.0, -0.3, 0.0), []
+    def goto(x, y, z, yaw):
+        sent.append(yaw); d._tgt = (x, y, z, yaw); d.yaw = yaw          # the drone follows instantly here
+    d._goto = goto
+    d._wait = lambda cond, timeout, what: None
+    r = d.rotate(90)
+    assert len(sent) == 6 and sent[-1] == pytest.approx(math.radians(90))
+    assert all(b > a for a, b in zip(sent, sent[1:]))                    # one way, in steps
+    assert d._tgt[:3] == (0.1, 0.0, -0.3)                                 # position and height kept
+    assert r["net_heading_change_deg"] == pytest.approx(90.0)
+
+
+def test_move_after_a_turn_uses_the_commanded_heading():
+    d = Drone.__new__(Drone)
+    d.x = d.y = 0.0; d.z, d.yaw, d.target_height = -0.3, math.radians(72), None
+    d._tgt, sent = (0.0, 0.0, -0.3, math.radians(90)), []
+    d._goto = lambda x, y, z, yaw: (sent.append((x, y, yaw)), setattr(d, "_tgt", (x, y, z, yaw)))
+    d._wait = lambda cond, timeout, what: None
+    d._dist = lambda *a: 0.0
+    d._update = lambda *a: None
+    d.move("forward", 0.2)
+    x, y, yaw = sent[0]
+    assert x == pytest.approx(0.0, abs=1e-9) and y == pytest.approx(0.2) and yaw == pytest.approx(math.radians(90))
