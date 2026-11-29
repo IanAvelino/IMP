@@ -3,8 +3,9 @@
   python tools/flow_check.py                      # over DroneBridge WiFi (tcp:192.168.2.1:5760)
   python tools/flow_check.py <connection>
 
-Hold the drone level ~50 cm above a textured, well-lit floor, nose pointing away from you, and
-follow the prompts. Read-only: sends no commands apart from asking for message rates.
+Hold the drone level ~70 cm above a textured, well-lit floor, nose pointing away from you, and
+follow the prompts. Above 0.5 m matters: while disarmed and lower than that, the EKF replaces the flow with zero
+(AP_NavEKF3_OptFlowFusion.cpp: lets the drone be carried around), so its position would not move at all. Read-only: sends no commands apart from asking for message rates.
 """
 import math
 import sys
@@ -14,8 +15,9 @@ from pymavlink import mavutil
 
 CONNECTION = sys.argv[1] if len(sys.argv) > 1 else "tcp:192.168.2.1:5760"
 ML = mavutil.mavlink
-PHASES = [("HOLD STILL", 8), ("Slowly move FORWARD ~50 cm, then back", 14),
-          ("Slowly move RIGHT ~50 cm, then back", 14), ("HOLD STILL", 5)]
+PHASES = [("HOLD STILL", 6), ("Slowly move FORWARD 50 cm and HOLD there", 8), ("Move BACK to the start", 8),
+          ("Slowly move RIGHT 50 cm and HOLD there", 8), ("Move BACK to the start", 8), ("HOLD STILL", 4)]
+MIN_HEIGHT_M = 0.55
 
 
 def main():
@@ -60,7 +62,7 @@ def main():
                 s["texts"].append(msg.text)
                 print(f"      drone says: {msg.text}")
 
-    print("Hold the drone level ~50 cm above the floor, nose pointing away from you.")
+    print("Hold the drone level ~70 cm above the floor (above 0.5 m!), nose pointing away from you.")
     for i in (3, 2, 1):
         print(f"   starting in {i} ...")
         pump(1)
@@ -85,9 +87,12 @@ def main():
                 if abs(v) > abs(best[k]):
                     best[k] = v
             best["range"].append(s["range"]); best["q"].append(s["q"]); best["rel"].append(s["rel"])
+            best["end"] = (fwd, right, s["of_fwd"] - of0[0], s["of_right"] - of0[1])
+            low = s["range"] is not None and s["range"] < MIN_HEIGHT_M
             print(f"   range {s['range'] if s['range'] is not None else '-':>5} m | flow quality {s['q'] if s['q'] is not None else '-':>3}"
                   f" | EKF flow position {'yes' if s['rel'] else 'no '} | EKF fwd {fwd:+.2f} right {right:+.2f}"
-                  f" | flow-only fwd {s['of_fwd'] - of0[0]:+.2f} right {s['of_right'] - of0[1]:+.2f} m")
+                  f" | flow-only fwd {s['of_fwd'] - of0[0]:+.2f} right {s['of_right'] - of0[1]:+.2f} m"
+                  + ("   << TOO LOW - hold it higher" if low else ""))
         results.append((label, best))
 
     print("\n=== summary ===")
@@ -97,7 +102,10 @@ def main():
     print(f"height seen        : {min(ranges):.2f}-{max(ranges):.2f} m" if ranges else "height seen        : none (rangefinder silent)")
     print(f"flow quality       : {min(quals)}-{max(quals)} (0-255)" if quals else "flow quality       : none (flow silent)")
     print(f"EKF using the flow : {'yes' if fused else 'NO'}")
-    fwd_move, right_move = results[1][1], results[2][1]
+    for label, b in results[1:5]:
+        f, r, of, orr = b["end"]
+        print(f"end of '{label}': EKF fwd {f:+.2f} right {r:+.2f} m | flow-only fwd {of:+.2f} right {orr:+.2f} m")
+    fwd_move, right_move = results[1][1], results[3][1]
     print(f"forward phase      : largest forward {fwd_move['fwd']:+.2f} m, sideways {fwd_move['right']:+.2f} m")
     print(f"right phase        : largest right   {right_move['right']:+.2f} m, forward/back {right_move['fwd']:+.2f} m")
     print(f"flow-only, forward : forward {fwd_move['of_fwd']:+.2f} m, sideways {fwd_move['of_right']:+.2f} m")
