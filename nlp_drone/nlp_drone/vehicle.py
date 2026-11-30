@@ -2,6 +2,7 @@
 
 Moves are body-relative (forward = where the nose points) and keep the current heading.
 """
+import contextlib
 import math
 import threading
 import time
@@ -463,6 +464,34 @@ class Drone:
         return math.dist((self.x, self.y, self.z), (x, y, z))
 
     # ---------- public ----------
+    @contextlib.contextmanager
+    def airborne_guard(self):
+        """While the program waits for the next command (voice prompt, recording, transcription, confirmation) with
+        the drone in the air, keep the flip protection, the height ceiling and the height hold running in the
+        background. A failure there (ceiling landing, flip cut) is re-raised when the wait ends."""
+        if not self.armed:
+            yield
+            return
+        stop, errors = threading.Event(), []
+        def watch():
+            try:
+                while not stop.is_set() and self.armed:
+                    self._update(0.2)
+                    self._check_upright()
+                    self._height_hold()
+            except BaseException as e:               # report it once the wait ends
+                errors.append(e)
+                self.log(f"  while waiting for the next command: {e}")
+        thread = threading.Thread(target=watch, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join(2.0)
+        if errors:
+            raise errors[0]
+
     def state(self):
         self._update(0.3)
         return State(airborne=self.armed and self.height_m() > 0.15, altitude_m=max(self.height_m(), 0.0))

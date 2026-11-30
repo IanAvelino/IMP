@@ -7,6 +7,7 @@
   python -m nlp_drone.run --connect udp:<bridge-ip>:<port> --mic   # real drone via the ESP32 bridge (check DroneBridge settings)
 """
 import argparse
+import contextlib
 import signal
 import time
 from pathlib import Path
@@ -125,12 +126,16 @@ def main():
             if viewer:
                 viewer.publish(msg)
 
-        def one(text):
+        def confirmed(text):
             if real and not args.yes:
                 r = parse(text)
                 if input(f"  send {[str(c) for c in r.commands]} to the REAL drone? [y/N] ").lower() != "y":
-                    print("  cancelled"); return
-            handle(text, drone, log=log)
+                    print("  cancelled"); return False
+            return True
+
+        def one(text):
+            if confirmed(text):
+                handle(text, drone, log=log)
 
         if args.text:
             one(args.text)
@@ -141,10 +146,17 @@ def main():
         else:
             print("Push-to-talk. Ctrl+C at the prompt to quit.")
             while True:
-                audio = stt.record_push_to_talk()
-                text, dt = stt.timed(model, audio)
-                print(f"  ({model.name}: {dt:.2f} s)")
-                one(text)
+                # between commands the drone may be hovering: keep its safety checks and height hold running
+                # while we wait for the next one (2026-11-29: commands given one at a time)
+                with (drone.airborne_guard() if drone is not None else contextlib.nullcontext()):
+                    if drone is not None and drone.armed:
+                        print("  (hovering - waiting for the next command; Ctrl+C here lands)")
+                    audio = stt.record_push_to_talk()
+                    text, dt = stt.timed(model, audio)
+                    print(f"  ({model.name}: {dt:.2f} s)")
+                    ok = confirmed(text)
+                if ok:
+                    handle(text, drone, log=log)
     except EmergencyStop:
         print("  program stopped after the emergency stop - check the drone before flying again")
     except KeyboardInterrupt:

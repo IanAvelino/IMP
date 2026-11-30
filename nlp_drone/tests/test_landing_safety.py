@@ -317,3 +317,28 @@ def test_height_hold_backs_off_when_already_heading_to_the_target():
     d._hh_prev = (time.time() - 0.3, 0.41)                # ...but already sinking 0.1 m/s towards 0.3 m
     d._height_hold()
     assert not d.sent or d.sent[0] < -0.03 + vehicle.HEIGHT_HOLD_GAIN * (0.38 - 0.3)   # less (or no) push down
+
+
+def test_airborne_guard_keeps_checking_while_waiting():
+    """Between voice commands the drone hovers while the program waits for input: the safety checks must run."""
+    d = Drone.__new__(Drone)
+    d.log, d.armed, calls = (lambda *a: None), True, []
+    d._update = lambda duration=0.1: time.sleep(0.01)
+    d._height_hold = lambda: None
+    def check():
+        calls.append(1)
+        if len(calls) == 5:
+            raise RuntimeError("0.56 m: at the 0.6 m height ceiling - landed")
+    d._check_upright = check
+    with pytest.raises(RuntimeError, match="ceiling"):
+        with d.airborne_guard():
+            time.sleep(0.3)                              # "waiting for the next command"
+    assert len(calls) == 5
+
+
+def test_airborne_guard_does_nothing_on_the_ground():
+    d = Drone.__new__(Drone)
+    d.armed = False
+    d._update = lambda *a: (_ for _ in ()).throw(AssertionError("must not poll on the ground"))
+    with d.airborne_guard():
+        pass
