@@ -42,14 +42,16 @@ def validate(commands, state=None, max_altitude=MAX_ALTITUDE_M):
             d, dist = p["direction"], p["distance_m"]
             if not (0 < dist <= MAX_STEP_M):
                 reasons.append(f"{tag}: distance must be >0 and <= {MAX_STEP_M} m")
+            # only a vertical move changes the height (2026-12-01: hovering at 0.28 m, a level 'move forward' was
+            # refused as "would descend to 0.28 m")
             if d == "up":
                 s.altitude_m += dist
+                if s.altitude_m > max_altitude:
+                    reasons.append(f"{tag}: would climb to {s.altitude_m:.2f} m (max {max_altitude:g} m)")
             elif d == "down":
                 s.altitude_m -= dist
-            if s.altitude_m > max_altitude:
-                reasons.append(f"{tag}: would climb to {s.altitude_m:.2f} m (max {max_altitude:g} m)")
-            if s.altitude_m < MIN_ALTITUDE_M:
-                reasons.append(f"{tag}: would descend to {s.altitude_m:.2f} m (min {MIN_ALTITUDE_M} m) - use 'land'")
+                if s.altitude_m < MIN_ALTITUDE_M:
+                    reasons.append(f"{tag}: would descend to {s.altitude_m:.2f} m (min {MIN_ALTITUDE_M} m) - use 'land'")
         elif c.intent == "rotate":
             if abs(p["degrees"]) > MAX_ROTATE_DEG:
                 reasons.append(f"{tag}: rotation limited to {MAX_ROTATE_DEG:g} degrees")

@@ -127,7 +127,9 @@ def main():
                 viewer.publish(msg)
 
         def confirmed(text):
-            if real and not args.yes:
+            # only the take-off is confirmed: once the drone is in the air, a spoken command is flown straight away
+            # (it still has to parse cleanly and pass the validator; Ctrl+C at the prompt lands)
+            if real and not args.yes and not (drone is not None and drone.armed):
                 r = parse(text)
                 if input(f"  send {[str(c) for c in r.commands]} to the REAL drone? [y/N] ").lower() != "y":
                     print("  cancelled"); return False
@@ -148,7 +150,7 @@ def main():
             while True:
                 # between commands the drone may be hovering: keep its safety checks and height hold running
                 # while we wait for the next one (2026-11-29: commands given one at a time)
-                with (drone.airborne_guard() if drone is not None else contextlib.nullcontext()):
+                with (drone.airborne_guard(interrupt_main=True) if drone is not None else contextlib.nullcontext()):
                     if drone is not None and drone.armed:
                         print("  (hovering - waiting for the next command; Ctrl+C here lands)")
                     audio = stt.record_push_to_talk()

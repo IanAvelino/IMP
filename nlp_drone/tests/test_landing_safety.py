@@ -342,3 +342,57 @@ def test_airborne_guard_does_nothing_on_the_ground():
     d._update = lambda *a: (_ for _ in ()).throw(AssertionError("must not poll on the ground"))
     with d.airborne_guard():
         pass
+
+
+def test_airborne_guard_ends_the_wait_at_once_on_a_failure():
+    """2026-12-01: the motors were cut while the voice prompt waited for Enter; nothing read the telemetry for 37 s.
+    The failure must end the wait straight away and be reported as itself, not as a Ctrl+C."""
+    d = Drone.__new__(Drone)
+    d.log, d.armed = (lambda *a: None), True
+    d._update = lambda duration=0.1: time.sleep(0.01)
+    d._height_hold = lambda: None
+    def check():
+        raise RuntimeError("0.87 m during the ceiling landing - motors stopped")
+    d._check_upright = check
+    t0 = time.time()
+    with pytest.raises(RuntimeError, match="motors stopped"):
+        with d.airborne_guard(interrupt_main=True):
+            time.sleep(5)                                # "waiting for the next command" (would be input())
+    assert time.time() - t0 < 2
+
+
+def test_flip_check_sees_a_short_tilt_between_checks():
+    """2026-12-01 (loose battery): pitch hit 58 deg for ~0.15 s between two 0.2 s checks and was missed."""
+    d = Drone.__new__(Drone)
+    d.armed, d.kills = True, []
+    d.roll, d.pitch = 0.0, 0.3                           # latest sample: 17 deg...
+    d.peak_tilt = 58.0                                   # ...but it went past 58 deg since the last check
+    d.kill = lambda: d.kills.append(1)
+    d.max_height_m = None
+    with pytest.raises(RuntimeError, match="tilted 58"):
+        d._check_upright()
+    assert d.kills
+
+
+def test_flip_check_peak_resets_after_each_check():
+    d = Drone.__new__(Drone)
+    d.armed, d.kills = True, []
+    d.roll, d.pitch, d.peak_tilt = 0.05, 0.0, 20.0
+    d.kill = lambda: d.kills.append(1)
+    d.max_height_m = None
+    d._check_upright()
+    assert d.peak_tilt < 5 and not d.kills
+
+
+def test_level_move_allowed_while_hovering_slightly_low():
+    """2026-12-01, commands one at a time: hovering at 0.28-0.29 m, 'move forward 0.2' and 'move back 0.2' were refused
+    as "would descend to 0.28 m"."""
+    from nlp_drone.parser import parse
+    from nlp_drone.validator import validate, State
+    for text in ("move forward 0.2 metres", "move back 0.2 metres", "turn right 90 degrees"):
+        ok, why = validate(parse(text).commands, State(airborne=True, altitude_m=0.28), max_altitude=0.6)
+        assert ok, why
+    ok, why = validate(parse("move down 0.2 metres").commands, State(airborne=True, altitude_m=0.3), max_altitude=0.6)
+    assert not ok and "descend" in why[0]
+    ok, why = validate(parse("move up 0.4 metres").commands, State(airborne=True, altitude_m=0.3), max_altitude=0.6)
+    assert not ok and "climb" in why[0]

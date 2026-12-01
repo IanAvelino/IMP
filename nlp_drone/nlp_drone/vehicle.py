@@ -4,6 +4,7 @@ Moves are body-relative (forward = where the nose points) and keep the current h
 """
 import contextlib
 import math
+import signal
 import threading
 import time
 from pymavlink import mavutil
@@ -47,7 +48,11 @@ HANDOVER_MIN_ALT_M = 0.06   # don't trust a flow position below this (was 0.12; 
                             # already 9-14 cm up and has a flow position, and the rate-only climb before the
                             # hand-over surged to 0.45 m - the EKF under-reads a fast lift-off, 2026-11-29)
 HANDOVER_MAX_ALT_M = 0.40   # still no position by here -> land
-FLIP_LIMIT_DEG = 35.0       # tilt beyond this at any point while armed -> stop the motors
+FLIP_LIMIT_DEG = 35.0       # tilt beyond this at any point while armed -> stop the motors (checked against the largest
+                            # tilt since the last check: 2026-12-01 a loose battery pitched it to 58 deg for ~0.15 s
+                            # between two 0.2 s checks and it went unnoticed)
+TAKEOFF_MAX_DRIFT_M = 0.5   # a pad take-off that ends further than this from the pad went wrong -> land, don't hover
+                            # (2026-12-01: the loose-battery take-off ended 1.15 m away and still reported 'done')
 SLOW_TAKEOFF_TIMEOUT_S = 20
 HANDOVER_RETRY_S = 5        # keep asking for GUIDED this long at the hand-over height, then land
 # ArduPilot raises its EKF failsafe ~1 s after arming without a position, and then refuses GUIDED until the
@@ -226,6 +231,8 @@ class Drone:
                     self.floor_z = f if self.floor_z is None else self.floor_z + FLOOR_FILTER * (f - self.floor_z)
             elif t == "ATTITUDE":
                 self.roll, self.pitch, self.yaw = msg.roll, msg.pitch, msg.yaw
+                tilt = math.degrees(max(abs(msg.roll), abs(msg.pitch)))
+                self.peak_tilt = max(getattr(self, "peak_tilt", 0.0), tilt) if self.armed else 0.0
             elif t == "EKF_STATUS_REPORT":
                 self.ekf_flags = msg.flags
             elif t == "DISTANCE_SENSOR" and msg.orientation == ML.MAV_SENSOR_ROTATION_PITCH_270:
@@ -256,11 +263,18 @@ class Drone:
             return max(0.0, self.range_m - self.range_ground)
         return self.rel_alt
 
+    def _tilt_deg(self):
+        """The largest tilt seen since the last call (not just the latest sample), in degrees."""
+        now = math.degrees(max(abs(self.roll), abs(self.pitch)))
+        peak = max(now, getattr(self, "peak_tilt", 0.0))
+        self.peak_tilt = now
+        return peak
+
     def _check_upright(self):
         """Flip protection for every step: a hovering/moving quad never tilts this far, so stop the motors
         (the first real take-off flipped and still 'reached' its altitude on the way over). Also enforces
         the height ceiling, if one is set."""
-        tilt = math.degrees(max(abs(self.roll), abs(self.pitch)))
+        tilt = self._tilt_deg()
         if self.armed and tilt > FLIP_LIMIT_DEG:
             self.kill()
             raise RuntimeError(f"tilted {tilt:.0f} deg - motors stopped")
@@ -322,7 +336,7 @@ class Drone:
         end, since = time.time() + timeout, None
         while self.armed:
             self._update(0.2)
-            tilt = math.degrees(max(abs(self.roll), abs(self.pitch)))
+            tilt = self._tilt_deg()
             if self.armed and tilt > FLIP_LIMIT_DEG:
                 self.kill()
                 raise RuntimeError(f"tilted {tilt:.0f} deg while landing - motors stopped")
@@ -465,14 +479,17 @@ class Drone:
 
     # ---------- public ----------
     @contextlib.contextmanager
-    def airborne_guard(self):
+    def airborne_guard(self, interrupt_main=False):
         """While the program waits for the next command (voice prompt, recording, transcription, confirmation) with
         the drone in the air, keep the flip protection, the height ceiling and the height hold running in the
-        background. A failure there (ceiling landing, flip cut) is re-raised when the wait ends."""
+        background. A failure there (ceiling landing, flip cut) is re-raised when the wait ends. interrupt_main: end
+        the wait at once (Ctrl+C on the main thread) rather than when the user next presses Enter - 2026-12-01 the
+        motors were cut while the prompt sat waiting, and for 37 s nothing read the telemetry or wrote the log."""
         if not self.armed:
             yield
             return
         stop, errors = threading.Event(), []
+        main = threading.main_thread().ident if interrupt_main else None
         def watch():
             try:
                 while not stop.is_set() and self.armed:
@@ -482,10 +499,18 @@ class Drone:
             except BaseException as e:               # report it once the wait ends
                 errors.append(e)
                 self.log(f"  while waiting for the next command: {e}")
+                if main is not None and not stop.is_set():
+                    signal.pthread_kill(main, signal.SIGINT)
+                while not stop.is_set():              # keep reading the telemetry (and logging) until the wait ends
+                    self._update(0.2)
         thread = threading.Thread(target=watch, daemon=True)
         thread.start()
         try:
             yield
+        except KeyboardInterrupt:
+            if errors:                                # our own interrupt: report the real failure, not "bye"
+                raise errors[0] from None
+            raise
         finally:
             stop.set()
             thread.join(2.0)
@@ -494,7 +519,10 @@ class Drone:
 
     def state(self):
         self._update(0.3)
-        return State(airborne=self.armed and self.height_m() > 0.15, altitude_m=max(self.height_m(), 0.0))
+        airborne = self.armed and self.height_m() > 0.15
+        # airborne: the height it is holding (the target), not the latest reading, which wobbles +-5 cm around it
+        held = getattr(self, "target_height", None)
+        return State(airborne=airborne, altitude_m=held if airborne and held else max(self.height_m(), 0.0))
 
     def set_mode(self, name):
         self.m.set_mode(self.m.mode_mapping()[name])
@@ -597,8 +625,12 @@ class Drone:
         self.target_height = altitude_m
         self._wait(lambda: abs(self.height_m() - altitude_m) <= (1 - CLIMB_FRACTION) * altitude_m + 0.03, 10,
                    "take-off from the pad")
+        drift = math.dist(start_xy, (self.x, self.y))
+        if drift > TAKEOFF_MAX_DRIFT_M:
+            raise RuntimeError(f"the take-off ended {drift:.2f} m from the pad (more than {TAKEOFF_MAX_DRIFT_M:g} m) - "
+                               "something went wrong: landing")
         return {"target_alt_m": altitude_m, "achieved_alt_m": round(self.height_m(), 3), "pad_takeoff": True,
-                "takeoff_drift_m": round(math.dist(start_xy, (self.x, self.y)), 3)}
+                "takeoff_drift_m": round(drift, 3)}
 
     def _param(self, name, default):
         for _ in range(3):

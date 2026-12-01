@@ -75,10 +75,23 @@ def timed(stt, audio):
     return text, time.perf_counter() - t0
 
 
+def _drop_typed_ahead():
+    """Throw away keys pressed while the last command was flying (2026-12-01: an Enter pressed during a move was
+    kept and started the next recording by itself)."""
+    import sys
+    try:
+        import termios
+        if sys.stdin.isatty():
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    except (ImportError, OSError):
+        pass
+
+
 def record_push_to_talk():
     """Press Enter to start, Enter to stop. Returns float32 audio at 16 kHz."""
     import sounddevice as sd
     frames = []
+    _drop_typed_ahead()
     input("  [Enter] to start speaking...")
     with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
                         callback=lambda data, *_: frames.append(data.copy())):
