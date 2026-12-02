@@ -2,6 +2,7 @@
 
 Moves are body-relative (forward = where the nose points) and keep the current heading.
 """
+import collections
 import contextlib
 import math
 import signal
@@ -51,6 +52,12 @@ HANDOVER_MAX_ALT_M = 0.40   # still no position by here -> land
 FLIP_LIMIT_DEG = 35.0       # tilt beyond this at any point while armed -> stop the motors (checked against the largest
                             # tilt since the last check: 2026-12-01 a loose battery pitched it to 58 deg for ~0.15 s
                             # between two 0.2 s checks and it went unnoticed)
+# Motor-output wobble during the take-off: standard deviation of (right - left) and (front - back) motor outputs over
+# each 2 s of the climb. Healthy flights 25-140 us; 2026-12-01 12:18 reached 516 us in the climb, and the next flight
+# (2026-12-02) sat at 440-500 us (motors slammed to minimum 12 % of the time), lost the front-right motor's lift
+# mid-turn and flipped.
+MOTOR_SWING_MAX_US = 250
+MOTOR_SWING_FROM_S = 3.0          # skip the spool-up and lift-off from the pad
 TAKEOFF_MAX_DRIFT_M = 0.5   # a pad take-off that ends further than this from the pad went wrong -> land, don't hover
                             # (2026-12-01: the loose-battery take-off ended 1.15 m away and still reported 'done')
 SLOW_TAKEOFF_TIMEOUT_S = 20
@@ -242,6 +249,9 @@ class Drone:
             elif t == "SERVO_OUTPUT_RAW":
                 self.motor_max = max(msg.servo1_raw, msg.servo2_raw, msg.servo3_raw, msg.servo4_raw)
                 self.motor_t = time.time()
+                if not hasattr(self, "_motor_hist"):
+                    self._motor_hist = collections.deque(maxlen=1200)   # ~30 s
+                self._motor_hist.append((self.motor_t, msg.servo1_raw, msg.servo2_raw, msg.servo3_raw, msg.servo4_raw))
             elif t == "GLOBAL_POSITION_INT":
                 self.rel_alt = msg.relative_alt / 1000.0
             elif t == "HEARTBEAT" and msg.autopilot != ML.MAV_AUTOPILOT_INVALID:   # FC only, not GCS/radio
@@ -616,7 +626,7 @@ class Drone:
         on a jerk-limited path; then the target is re-referenced to the rangefinder and the height hold takes over."""
         self.log("  launch pad: ArduPilot take-off on rangefinder height and flow position")
         self.arm()
-        start_xy = (self.x, self.y)
+        start_xy, t_cmd = (self.x, self.y), time.time()
         self._cmd(ML.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, altitude_m)
         self._wait(lambda: self.height_m() >= CLIMB_FRACTION * altitude_m - 0.03, 30, "take-off from the pad")
         settle_end = time.time() + 1.0
@@ -625,12 +635,39 @@ class Drone:
         self.target_height = altitude_m
         self._wait(lambda: abs(self.height_m() - altitude_m) <= (1 - CLIMB_FRACTION) * altitude_m + 0.03, 10,
                    "take-off from the pad")
+        self._check_motor_swing(t_cmd + MOTOR_SWING_FROM_S)
         drift = math.dist(start_xy, (self.x, self.y))
         if drift > TAKEOFF_MAX_DRIFT_M:
             raise RuntimeError(f"the take-off ended {drift:.2f} m from the pad (more than {TAKEOFF_MAX_DRIFT_M:g} m) - "
                                "something went wrong: landing")
         return {"target_alt_m": altitude_m, "achieved_alt_m": round(self.height_m(), 3), "pad_takeoff": True,
                 "takeoff_drift_m": round(drift, 3)}
+
+    def _motor_swing_us(self, since, window_s=2.0):
+        """Largest standard deviation, over any window_s block since `since`, of the roll (right - left) and pitch
+        (front - back) motor-output differences, in us; None without enough samples. Outputs 1-4 = rear-right,
+        front-right, rear-left, front-left."""
+        q = [m for m in getattr(self, "_motor_hist", ()) if m[0] >= since]
+        def sd(v):
+            mu = sum(v) / len(v)
+            return math.sqrt(sum((x - mu) ** 2 for x in v) / len(v))
+        worst, start = None, since
+        while True:
+            block = [m for m in q if start <= m[0] < start + window_s]
+            if len(block) >= 10:
+                rl = [(a + b) - (c + d) for _, a, b, c, d in block]
+                fb = [(b + d) - (a + c) for _, a, b, c, d in block]
+                worst = max(worst or 0.0, sd(rl), sd(fb))
+            start += window_s
+            if not q or start > q[-1][0]:
+                return worst
+
+    def _check_motor_swing(self, since):
+        swing = self._motor_swing_us(since)
+        if swing is not None and swing > MOTOR_SWING_MAX_US:
+            raise RuntimeError(f"the motors are swinging +-{swing:.0f} us to hold it level (healthy: ~30 us) - something is "
+                               "loose or flexing (motor screws, frame arms, flight-controller stack, battery strap) or a "
+                               "prop is damaged: landing; check it before flying again")
 
     def _param(self, name, default):
         for _ in range(3):

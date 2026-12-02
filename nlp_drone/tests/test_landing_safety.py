@@ -396,3 +396,24 @@ def test_level_move_allowed_while_hovering_slightly_low():
     assert not ok and "descend" in why[0]
     ok, why = validate(parse("move up 0.4 metres").commands, State(airborne=True, altitude_m=0.3), max_altitude=0.6)
     assert not ok and "climb" in why[0]
+
+
+def _swing_drone(pairs):
+    import collections
+    d = Drone.__new__(Drone)
+    now = time.time()
+    d._motor_hist = collections.deque((now - 1 + i * 0.01, *pairs[i % len(pairs)]) for i in range(100))
+    return d
+
+
+def test_motor_swing_flags_the_wobble_before_the_flip():
+    """2026-12-02: outputs alternating like this (right pair vs left pair) - 435 us sd - before the front-right lost lift."""
+    d = _swing_drone([(1285, 1100, 1650, 1644), (1548, 1588, 1211, 1428)])
+    with pytest.raises(RuntimeError, match="loose or flexing"):
+        d._check_motor_swing(time.time() - 2)
+
+
+def test_motor_swing_passes_a_healthy_hover():
+    d = _swing_drone([(1414, 1418, 1414, 1420), (1421, 1418, 1417, 1423), (1405, 1430, 1420, 1412)])
+    d._check_motor_swing(time.time() - 2)
+    assert d._motor_swing_us(time.time() - 2) < 40
